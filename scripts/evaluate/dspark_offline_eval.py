@@ -452,8 +452,13 @@ def _chat_template_kwargs(args: argparse.Namespace | None) -> dict[str, Any]:
     return {"enable_thinking": enable_thinking == "true"}
 
 
-def _looks_like_chatml(text: str) -> bool:
-    return "<|im_start|>" in text or "<|im_end|>" in text
+def _looks_like_rendered_prompt(text: str) -> bool:
+    if "<|im_start|>" in text or "<|im_end|>" in text:
+        return True
+    text = text.strip()
+    return text.startswith(("<_system>", "<_user>")) and text.endswith(
+        ("<_bot>", "<_bot><think>", "<_bot></think>")
+    )
 
 
 def _format_raw_prompt(
@@ -463,7 +468,7 @@ def _format_raw_prompt(
     args: argparse.Namespace | None,
 ) -> str:
     mode = getattr(args, "raw_prompt_mode", "auto") if args is not None else "auto"
-    if mode == "raw" or (mode == "auto" and _looks_like_chatml(prompt)):
+    if mode == "raw" or (mode == "auto" and _looks_like_rendered_prompt(prompt)):
         return prompt
     return tokenizer.apply_chat_template(
         [{"role": "user", "content": prompt}],
@@ -1399,7 +1404,8 @@ def generate_decoding_sample(
     position_ids = torch.arange(output_ids.shape[1], device=device).unsqueeze(0)
     past_key_values_target = DynamicCache()
 
-    output = target_model(
+    prefill = getattr(target_model, "prefill_last_logits", target_model)
+    output = prefill(
         input_ids=input_ids,
         position_ids=position_ids[:, :num_input_tokens],
         past_key_values=past_key_values_target,
@@ -1541,7 +1547,8 @@ def generate_base_model_sample(
     position_ids = torch.arange(max_length, device=device).unsqueeze(0)
     past_key_values = DynamicCache()
 
-    output = target_model(
+    prefill = getattr(target_model, "prefill_last_logits", target_model)
+    output = prefill(
         input_ids=input_ids,
         position_ids=position_ids[:, :num_input_tokens],
         past_key_values=past_key_values,
@@ -2301,12 +2308,27 @@ def _evaluate_dataset(
             base_total_output_tokens += int(base_response.num_output_tokens)
         stats.add_response(response)
         if not args.skip_artifacts:
+            proposals = response.proposal_lengths
+            accepted = response.accepted_draft_lengths
+            num_proposals = len(proposals)
+            num_accepted = sum(accepted)
             artifacts.append(
                 {
                     "prompt": prompt,
                     "output_token_ids": response.output_ids[0].tolist(),
                     "num_input_tokens": int(response.num_input_tokens),
                     "source_index": idx,
+                    "num_output_tokens": int(response.num_output_tokens),
+                    "num_proposals": num_proposals,
+                    "num_proposed_draft_tokens": sum(proposals),
+                    "num_accepted_draft_tokens": num_accepted,
+                    "acceptance_length": (
+                        1.0 + num_accepted / num_proposals if num_proposals else 1.0
+                    ),
+                    "first_token_proposals": sum(
+                        length > 0 for length in response.position_proposal_lengths
+                    ),
+                    "first_token_accepts": sum(length > 0 for length in accepted),
                 }
             )
         if (

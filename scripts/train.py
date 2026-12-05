@@ -757,6 +757,10 @@ def main(args: argparse.Namespace):  # noqa: C901
         preprocess=preprocess,
         train_data_ratio=args.train_data_ratio,
     )
+    if args.skip_validation:
+        # Workers are started on iteration. Keep the train split and omit the
+        # validation loader from the trainer so its workers are never launched.
+        val_loader = None
 
     # Get trainer kwargs from model class
     train_call_kwargs, val_call_kwargs = model_class.get_trainer_kwargs(**vars(args))
@@ -1618,7 +1622,13 @@ def parse_args():
         help="Save a checkpoint every N epochs. Values < 1 enable sub-epoch "
         "checkpointing (e.g. 0.5 = every half epoch).",
     )
-    parser.add_argument(
+    validation_options = parser.add_mutually_exclusive_group()
+    validation_options.add_argument(
+        "--skip-validation",
+        action="store_true",
+        help="Skip validation each epoch, retaining the existing train/validation split.",
+    )
+    validation_options.add_argument(
         "--save-best",
         action="store_true",
         default=False,

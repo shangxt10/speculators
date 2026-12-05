@@ -9,6 +9,7 @@ import re
 import sys
 import time
 from collections import deque
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,16 @@ def _dataset_choice(name: str) -> str:
 # ---------------------------------------------------------------------------
 # CLI & run configuration
 # ---------------------------------------------------------------------------
+
+
+def parse_token_range(value: str) -> tuple[int, int]:
+    match = re.fullmatch(r"(\d+)([kK]?)-(\d+)([kK]?)", value)
+    if not match:
+        raise argparse.ArgumentTypeError("expected a range such as 64k-128k or 65536-131072")
+    lo, hi = (int(match[i]) * (1024 if match[i + 1] else 1) for i in (1, 3))
+    if lo > hi:
+        raise argparse.ArgumentTypeError("lower token bound must not exceed upper bound")
+    return lo, hi
 
 
 def parse_args():
@@ -92,7 +103,24 @@ def parse_args():
             "(auto-detected from dataset config if not specified)"
         ),
     )
-    parser.add_argument("--limit", type=int, default=None, help="Stop after N rows")
+    agent_mode = parser.add_mutually_exclusive_group()
+    agent_mode.add_argument(
+        "--agent-last-selected-bot", action="store_true",
+        help="For local TeleChat system/dialog rows, regenerate only the last selected bot using its original history.",
+    )
+    agent_mode.add_argument(
+        "--agent-every-bot", action="store_true",
+        help="Regenerate each bot from its original history, including select=false bots.",
+    )
+    parser.add_argument("--agent-max-bot-turns", type=int,
+                        help="Maximum bot requests per source dialog in length-sampled mode")
+    parser.add_argument("--agent-prompt-range", type=parse_token_range, metavar="LOW-HIGH",
+                        help="Inclusive prompt-token window, e.g. 64k-128k (1k=1024)")
+    parser.add_argument("--agent-tokenizer", help="Target tokenizer path/id for measuring bot prefixes; defaults to --model")
+    parser.add_argument("--agent-trust-remote-code", action="store_true",
+                        help="Allow custom code when loading the length-sampling tokenizer")
+    parser.add_argument("--limit", type=int, default=None,
+                        help="Maximum new work items (bot turns with --agent-every-bot, otherwise rows)")
     parser.add_argument(
         "--concurrency",
         type=int,
@@ -138,6 +166,12 @@ def parse_args():
         ),
     )
     args = parser.parse_args()
+    if (args.agent_last_selected_bot or args.agent_every_bot) and not args.dataset_path:
+        parser.error("agent rollout modes require --dataset-path")
+    if (args.agent_max_bot_turns is None) != (args.agent_prompt_range is None):
+        parser.error("--agent-max-bot-turns and --agent-prompt-range must be used together")
+    if args.agent_max_bot_turns is not None and (not args.agent_every_bot or args.agent_max_bot_turns < 1):
+        parser.error("length sampling requires --agent-every-bot and a positive --agent-max-bot-turns")
     if args.max_retries < 0:
         parser.error("--max-retries must be >= 0")
     try:
@@ -213,6 +247,22 @@ def resolve_dataset_files(dataset_paths: list[str]) -> tuple[str, list[str]]:
     return dataset_format, [str(path) for path in files]
 
 
+def iter_jsonl_rows(files: list[str]) -> Iterator[dict[str, Any]]:
+    """Read independent JSON objects without coercing fields across rows."""
+    for path in files:
+        with open(path, encoding="utf-8-sig") as stream:
+            for line_no, line in enumerate(stream, 1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"{path}:{line_no}: {exc.msg}") from exc
+                if not isinstance(row, dict):
+                    raise ValueError(f"{path}:{line_no}: expected a JSON object")
+                yield row
+
+
 def load_input_dataset(
     dataset_paths: list[str] | None,
     *,
@@ -228,6 +278,8 @@ def load_input_dataset(
     """
     if dataset_paths:
         dataset_format, data_files = resolve_dataset_files(dataset_paths)
+        if all(Path(path).suffix.lower() == ".jsonl" for path in data_files):
+            return iter_jsonl_rows(data_files), f"local jsonl ({len(data_files)} file(s))", "train", data_files
         dataset = load_dataset(
             dataset_format,
             data_files=data_files,
@@ -313,6 +365,92 @@ def extract_conversation(
     if prompt:
         return [{"role": "user", "content": prompt}], []
     return [], []
+
+
+def agent_bot_prefixes(row: dict[str, Any], *, every_bot: bool):
+    """Yield (dialog index, original prefix) for each requested bot turn."""
+    dialog = row.get("dialog")
+    system = row.get("system", "")
+    if not isinstance(dialog, list) or not isinstance(system, str):
+        raise ValueError("Expected a dialog array and a string system prompt")
+    last = None
+    for i, turn in enumerate(dialog):
+        if not isinstance(turn, dict) or turn.get("role") not in ("bot", "user", "tool"):
+            raise ValueError(f"Invalid role at dialog[{i}]")
+        if not isinstance(turn.get("content"), str) or type(turn.get("select")) is not bool:
+            raise ValueError(f"Invalid content or select at dialog[{i}]")
+        if turn["select"]:
+            if turn["role"] != "bot":
+                raise ValueError(f"Only bot turns can be selected: dialog[{i}]")
+            last = i
+    if not every_bot and last is None:
+        return
+
+    messages = [{"role": "system", "content": system}] if system else []
+    for i, turn in enumerate(dialog):
+        role, content = turn["role"], turn["content"]
+        if role == "bot" and (every_bot or i == last):
+            if not messages:
+                raise ValueError("Selected bot has an empty prompt")
+            yield i, messages.copy()
+            if not every_bot:
+                return
+        # TeleChat's chat template supplies its own tool_response delimiters.
+        if role == "tool":
+            clean = content.strip()
+            if clean.startswith("<tool_response>") and clean.endswith("</tool_response>"):
+                content = clean[len("<tool_response>"):-len("</tool_response>")]
+        messages.append({"role": "assistant" if role == "bot" else role, "content": content})
+
+
+def choose_bot_indices(lengths, bounds, limit):
+    """Spread distinct turns over token positions, keeping both endpoints when possible."""
+    lo, hi = bounds
+    candidates = [(idx, size) for idx, size in lengths if lo <= size <= hi]
+    if not candidates:
+        return [idx for idx, size in lengths if size < lo][-1:]
+    if len(candidates) <= limit:
+        return [idx for idx, _ in candidates]
+    if limit == 1:
+        return [candidates[-1][0]]
+
+    # Order by token position even when a template drops earlier reasoning.
+    candidates.sort(key=lambda pair: (pair[1], pair[0]))
+    first, last = candidates[0][1], candidates[-1][1]
+    selected = [0]
+    for step in range(1, limit - 1):
+        ideal = first + (last - first) * step / (limit - 1)
+        # Reserve enough distinct candidates for the remaining targets.
+        choices = range(selected[-1] + 1, len(candidates) - (limit - step - 1))
+        ideal_rank = step * (len(candidates) - 1) / (limit - 1)
+        selected.append(min(choices, key=lambda j: (abs(candidates[j][1] - ideal), abs(j - ideal_rank))))
+    selected.append(len(candidates) - 1)
+    return sorted(candidates[j][0] for j in selected)
+
+
+def sampled_bot_indices(row, tokenizer, args):
+    params = args.sampling_params
+    template_kwargs = dict(params.get("chat_template_kwargs") or {})
+    template_kwargs.update(
+        tokenize=False,
+        add_generation_prompt=params.get("add_generation_prompt", True),
+        continue_final_message=params.get("continue_final_message", False),
+    )
+    if "chat_template" in params:
+        template_kwargs["chat_template"] = params["chat_template"]
+    if "tools" in params:
+        template_kwargs["tools"] = params["tools"]
+    lengths = []
+    for idx, prefix in agent_bot_prefixes(row, every_bot=True):
+        text = tokenizer.apply_chat_template(prefix, **template_kwargs)
+        ids = tokenizer.encode(text, add_special_tokens=params.get("add_special_tokens", False),
+                               truncation=False)
+        lengths.append((idx, len(ids)))
+    return set(choose_bot_indices(lengths, args.agent_prompt_range, args.agent_max_bot_turns))
+
+
+def agent_last_bot_prefix(row: dict[str, Any]) -> list[dict[str, str]] | None:
+    return next((prefix for _, prefix in agent_bot_prefixes(row, every_bot=False)), None)
 
 
 def prepare_row(
@@ -630,11 +768,42 @@ async def regenerate_conversation(
     appended to ``samples`` as they go, so the caller keeps partial progress if
     this raises.
     """
-    turns = item["turns"]
     tools = item.get("tools")
-    tool_results = deque(item.get("tool_results") or [])
     conv_id = item["primary_id"]
 
+    async def generate(prefix):
+        payload: dict[str, Any] = {
+            # Spread first: the keys below are ours to own and must not be
+            # overridden by user-supplied sampling params.
+            **sampling_params,
+            "model": model,
+            "messages": prefix,
+            "max_tokens": max_tokens,
+            "return_token_ids": True,  # prompt_token_ids + completion token_ids
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+
+        data = await post_fn(payload)
+        sample, assistant_msg, tool_calls = _sample_from_response(
+            data,
+            prefix=prefix,
+            conv_id=conv_id,
+            sample_index=len(samples),
+            idx=item["idx"],
+            endpoint=endpoint,
+            sampling_params=sampling_params,
+        )
+        samples.append(sample)
+        return assistant_msg, tool_calls
+
+    if "agent_prefix" in item:
+        await generate(item["agent_prefix"])
+        return False
+
+    turns = item["turns"]
+    tool_results = deque(item.get("tool_results") or [])
     prefix: list[dict[str, Any]] = []
     truncated = False
 
@@ -649,30 +818,7 @@ async def regenerate_conversation(
         # Tool-call loop: a tool call splices a cached result and continues;
         # a final answer ends the turn.
         while True:
-            payload: dict[str, Any] = {
-                # Spread first: the keys below are ours to own and must not be
-                # overridden by user-supplied sampling params.
-                **sampling_params,
-                "model": model,
-                "messages": prefix,
-                "max_tokens": max_tokens,
-                "return_token_ids": True,  # prompt_token_ids + completion token_ids
-            }
-            if tools:
-                payload["tools"] = tools
-                payload["tool_choice"] = "auto"
-
-            data = await post_fn(payload)
-            sample, assistant_msg, tool_calls = _sample_from_response(
-                data,
-                prefix=prefix,
-                conv_id=conv_id,
-                sample_index=len(samples),
-                idx=item["idx"],
-                endpoint=endpoint,
-                sampling_params=sampling_params,
-            )
-            samples.append(sample)
+            assistant_msg, tool_calls = await generate(prefix)
             prefix.append(assistant_msg)
 
             if not tool_calls:
@@ -837,6 +983,13 @@ async def main():
         args.model = await detect_model(endpoint)
 
     print(f"Using model: {args.model}")
+    agent_tokenizer = None
+    if args.agent_max_bot_turns is not None:
+        from transformers import AutoTokenizer
+
+        agent_tokenizer = AutoTokenizer.from_pretrained(
+            args.agent_tokenizer or args.model, trust_remote_code=args.agent_trust_remote_code
+        )
 
     # Get dataset configuration
     dataset_config = DATASET_CONFIGS[args.dataset]
@@ -851,7 +1004,13 @@ async def main():
         # Extract simple model name from full path
         model_name = args.model.split("/")[-1] if "/" in args.model else args.model
         model_name = sanitize_filename(model_name)
-        args.outfile = f"{args.dataset}_{model_name}.jsonl"
+        label = "agent_last_bot" if args.agent_last_selected_bot else args.dataset
+        if args.agent_every_bot:
+            label = "agent_every_bot"
+            if args.agent_prompt_range:
+                lo, hi = args.agent_prompt_range
+                label += f"_{lo}_{hi}_max{args.agent_max_bot_turns}"
+        args.outfile = f"{label}_{model_name}.jsonl"
 
     # Failed / partial conversations are written here instead of the training file.
     base, ext = os.path.splitext(args.outfile)
@@ -869,7 +1028,12 @@ async def main():
         for data_file in data_files:
             print(f"  - {data_file}")
     print(f"Split: {effective_split}")
-    print(f"Prompt field: {dataset_config.prompt_field}")
+    if args.agent_last_selected_bot:
+        print("Regenerating the last selected bot from original dialog history")
+    elif args.agent_every_bot:
+        print("Regenerating every bot from original dialog history (including select=false)")
+    else:
+        print(f"Prompt field: {dataset_config.prompt_field}")
     print(f"Output file: {args.outfile}")
     print(f"Error file: {error_outfile}")
     print()
@@ -933,21 +1097,41 @@ async def main():
                 if args.language_filter and row.get("language") != args.language_filter:
                     continue
 
-                prepared = prepare_row(row, dataset_config)
-                if prepared is None:
-                    continue
-                normalized, turns, tool_results = prepared
-
                 primary_id = _primary_identifier(row)
-                if primary_id in seen_ids:
+                if not args.agent_every_bot and primary_id in seen_ids:
                     continue
 
-                # Broken input tool schema: record and skip (don't crash the run).
                 try:
-                    tools = extract_tools(normalized)
+                    if args.agent_every_bot:
+                        selected = None
+                        if agent_tokenizer is not None:
+                            selected = await asyncio.to_thread(sampled_bot_indices, row, agent_tokenizer, args)
+                        for turn_idx, prefix in agent_bot_prefixes(row, every_bot=True):
+                            if selected is not None and turn_idx not in selected:
+                                continue
+                            turn_id = f"{primary_id}_bot{turn_idx}"
+                            if turn_id in seen_ids:
+                                continue
+                            await queue.put({"idx": index, "primary_id": turn_id, "agent_prefix": prefix})
+                            processed_count += 1
+                            if args.limit is not None and processed_count >= args.limit:
+                                break
+                        continue
+                    if args.agent_last_selected_bot:
+                        prefix = agent_last_bot_prefix(row)
+                        if prefix is None:
+                            continue
+                        item = {"agent_prefix": prefix}
+                    else:
+                        prepared = prepare_row(row, dataset_config)
+                        if prepared is None:
+                            continue
+                        normalized, turns, tool_results = prepared
+                        item = {"turns": turns, "tool_results": tool_results,
+                                "tools": extract_tools(normalized)}
                 except ValueError as exc:
                     logger.warning(
-                        "Skipping row %s: input tool schema is broken (%s)",
+                        "Skipping invalid row %s (%s)",
                         primary_id,
                         exc,
                     )
@@ -972,9 +1156,7 @@ async def main():
                     {
                         "idx": index,
                         "primary_id": primary_id,
-                        "turns": turns,
-                        "tools": tools,
-                        "tool_results": tool_results,
+                        **item,
                     }
                 )
                 processed_count += 1
