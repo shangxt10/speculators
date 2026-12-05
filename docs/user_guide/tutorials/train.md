@@ -593,6 +593,111 @@ speculators stitch-mtp \
 
 **Note:** There are a lot of configuration options available at this stage. We've attempted to set sensible defaults but please see the [train cli reference](/cli/train.md) to see all available options.
 
+## Ulysses sequence parallelism
+
+Ulysses splits the packed verifier context and draft blocks across devices in each sequence-parallel (SP) group. Attention exchanges sequence shards for head shards and exchanges the output back. Each SP group trains on one logical packed batch. The data-parallel degree is `world_size / sp_size`. With `--fsdp-shard`, model state is sharded across that data-parallel dimension.
+
+| Devices | `--sp-size` | DP degree | Use case                                                                                     |
+| ------- | ----------- | --------- | -------------------------------------------------------------------------------------------- |
+| 1       | 1           | 1         | Single-device baseline                                                                       |
+| 2       | 2           | 1         | DSpark SP smoke test and memory comparison                                                   |
+| 4       | 2           | 2         | SP with two data replicas. Add `--fsdp-shard` to shard the model state across each DP group. |
+
+Launch with `torchrun` and `--draft-attn-impl simple_flex_attention`. The SP degree must divide the world size, `--total-seq-len`, and the draft's query head count. KV heads must either divide the SP degree or be divisible by it. DSpark and DFlash also require `--max-anchors` to be divisible by the SP degree. See the [training CLI reference](../../cli/train.md#distributed-training-arguments).
+
+### Validate DSpark on Ascend
+
+Use Linux with compatible PyTorch, TorchNPU, and CANN versions. Run this preflight in the same environment you will use for training.
+
+```bash
+npu-smi info
+python -c 'import torch, torch_npu; print(torch.__version__, torch_npu.__version__); print("Visible NPUs:", torch.npu.device_count()); assert torch.npu.is_available() and torch.npu.device_count() >= 2'
+```
+
+Run the synthetic BF16 tests from the repository root. These tests need neither a verifier server nor prepared data.
+
+```bash
+# Two NPUs: BF16 Trainer parity and the 32K peak-memory comparison
+ASCEND_RT_VISIBLE_DEVICES=0,1 python -m pytest -sv tests/integration/test_dspark_sp_training.py -k 'fused_attention or long_context'
+
+# Four NPUs: SP=2 and DP=2, including DDP, FSDP, and checkpoint save/load
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 python -m pytest -sv tests/integration/test_dspark_sp_training.py -k 'dp_ddp or dp_fsdp'
+```
+
+The four-device cases also exercise fused loss and require a working Ascend Triton installation. Look for **2 passed** in each command. A skipped case means the required hardware or software was unavailable. The test compares losses, acceptance metrics, and parameter updates against SP=1. At 32K, it prints the maximum allocator peak across ranks and requires the SP=2 peak to be lower.
+
+### Train with precomputed verifier hidden states
+
+Prepare the dataset and capture verifier hidden states before running this comparison. `DATA_PATH` points at the prepared dataset. By default, the trainer reads the hidden-state files from `$DATA_PATH/hidden_states`. Use the same verifier and auxiliary layer IDs as the capture run. If you used explicit layer IDs, pass the same values with `--target-layer-ids` in all three commands below.
+
+Set the paths and run the following in Bash. Start at 8K to check the training loop, then export `SEQ_LEN=32768` and repeat with fresh output directories to test 32K. Keep the same seed, data, attention backend, anchor budget, and gradient accumulation in both runs.
+
+```bash
+VERIFIER=/path/to/verifier
+DATA_PATH=/path/to/prepared-data
+SEQ_LEN=${SEQ_LEN:-8192}
+RUN_ROOT="./runs/dspark-npu-${SEQ_LEN}"
+
+train_args=(
+  --speculator-type dspark
+  --verifier-name-or-path "$VERIFIER"
+  --data-path "$DATA_PATH"
+  --total-seq-len "$SEQ_LEN"
+  --max-anchors 512
+  --draft-attn-impl simple_flex_attention
+  --hidden-states-dtype bfloat16
+  --gradient-checkpointing
+  --gradient-accumulation-steps 2
+  --loss-fn kl_div
+  --loss-implementation eager
+  --optimizer-implementation eager
+  --seed 42
+  --log-freq 1
+  --max-steps 5
+  --no-resume-from-checkpoint
+)
+
+ASCEND_RT_VISIBLE_DEVICES=0 torchrun --standalone --nproc-per-node=1 \
+  -m speculators.train "${train_args[@]}" --sp-size 1 \
+  --on-missing raise --save-path "$RUN_ROOT/sp1"
+
+ASCEND_RT_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 \
+  -m speculators.train "${train_args[@]}" --sp-size 2 \
+  --on-missing raise --save-path "$RUN_ROOT/sp2"
+
+# Optional: four devices, two SP groups, and FSDP across the DP dimension
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc-per-node=4 \
+  -m speculators.train "${train_args[@]}" --sp-size 2 --fsdp-shard \
+  --on-missing raise --save-path "$RUN_ROOT/sp2-dp2-fsdp"
+```
+
+The one- and two-device runs both have DP=1, so their samplers use the same packing. Use at least ten packed training microbatches for five updates with `--gradient-accumulation-steps 2`. Check that both finish the five optimizer updates with finite losses. After the first update, compare `profile/peak_allocated_mb` and `profile/step_ms` at matching steps. The training log reports rank 0's allocator peak in MiB. Use the synthetic test's all-rank maximum and the device readings from `npu-smi info` when checking for allocator-external HCCL memory or a higher peak on another rank.
+
+On Ascend, the packed attention path uses fused attention for supported shapes and recomputes bounded query tiles in backward for other shapes. At 32K, DSpark's context plus draft blocks exceeds this implementation's fused KV-length limit and uses the tiled path. SP reduces context and drafter activations. Every rank still retains the verifier's final hidden states for building anchor targets.
+
+### Train with an online verifier
+
+Start the verifier on its serving devices as described in [Step 2](#step-2-launch-vllm-server). When running `scripts/launch_vllm.py train`, pass `--provenance-dir "$RUN_ROOT/sp2-online"` and use the same auxiliary layer IDs on server and trainer. Configure the server's hidden-state transfer so the training SP leaders can reach its outputs. For a file backend, this means a shared or otherwise reachable path.
+
+Reuse the Bash variables from the offline example and select the online source:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 \
+  -m speculators.train "${train_args[@]}" --sp-size 2 \
+  --on-missing generate --vllm-endpoint http://verifier-host:8000/v1 \
+  --save-path "$RUN_ROOT/sp2-online"
+```
+
+One leader per SP group requests a batch from the verifier and sends the activation shards and shared metadata to the other ranks. Use the offline runs for memory and step-time comparisons so verifier latency does not affect the results.
+
+### Resume and diagnose failures
+
+- For a mid-epoch resume, keep the data-parallel degree and gradient accumulation unchanged. Remove `--no-resume-from-checkpoint` and point `--save-path` at the existing run directory. If the DP size changed or the checkpoint lacks that metadata, resume from an end-of-epoch checkpoint.
+- If SP=1 runs out of memory at 32K, record the failure and repeat both runs at a shorter common length for a numeric peak comparison. Keep the 32K SP=2 result as a separate capacity check.
+- If HCCL initialization fails, confirm that both ranks see different NPUs and use the same software stack and device visibility. Run the synthetic two-device test before debugging verifier data.
+- If the trainer raises a packed-batch mismatch, verify that offline files are shared and stable across the SP ranks. For online errors, inspect the verifier and training leader logs first.
+- Archive the training log, `run.yaml`, `train_command.txt`, and `speculators.patch` with the measured peaks and checkpoint. Keep the verifier launch provenance with any online run.
+
 ## Step 5: Inspect Checkpoints
 
 After training, your checkpoints directory contains:
@@ -794,21 +899,3 @@ After training your model:
 2. **Deploy to production** - See [Serve in vLLM](serve_vllm.md)
 3. **Fine-tune further** - Use `--from-pretrained ./output/checkpoints/checkpoint_best` to continue training
 4. **Upload to HuggingFace** - Share your model with the community
-
-## Ulysses sequence parallelism
-
-Use `--sp-size` to split drafter training across devices for Eagle3, P-Eagle, DFlash, and DSpark. Launch with `torchrun` and `--draft-attn-impl simple_flex_attention`. The SP degree must divide the world size, packed sequence length, and query head count. DFlash and DSpark also require `--max-anchors` to be divisible by the SP degree. KV heads must either divide the SP degree or be divisible by it. When enabled, FSDP shards across the remaining data-parallel dimension.
-
-On Ascend, use a matching Linux PyTorch, torch-npu, and CANN environment with HCCL. The packed attention path uses Ascend fused attention for supported shapes and recomputes bounded attention tiles in backward for other shapes. To smoke-test DSpark with precomputed verifier hidden states:
-
-```bash
-ASCEND_RT_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc_per_node=2 \
-  -m speculators.train --speculator-type dspark \
-  --verifier-name-or-path "$VERIFIER" --data-path "$DATA_PATH" \
-  --save-path "$RUN_DIR" --on-missing raise \
-  --sp-size 2 --total-seq-len 32768 --max-anchors 512 \
-  --draft-attn-impl simple_flex_attention --gradient-checkpointing \
-  --loss-implementation eager --optimizer-implementation eager --log-freq 1 --max-steps 5
-```
-
-Compare with the same configuration at `--sp-size 1` in a separate run directory. Use the same packed batch and anchor budget when comparing `peak_allocated_mb` in the training profile. The peak tracks the device allocator and can exclude HCCL workspace. The SP degree changes the number of data replicas on a fixed number of devices. DFlash and DSpark transfer each rank's verifier context shard, while the final verifier hidden states remain available for gathering anchor targets.

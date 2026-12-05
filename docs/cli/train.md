@@ -105,6 +105,8 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--fsdp-shard`** (flag) Shard model parameters across GPUs with FSDP. By default, parameters are fully replicated (DDP-like). Enable this when the model does not fit in a single GPU's memory.
 
+- **`--sp-size`** (int, default: `1`) Set the Ulysses sequence-parallel degree for Eagle3, P-EAGLE, DFlash, or DSpark. Requires `torchrun` and `--draft-attn-impl simple_flex_attention`. The degree must divide the world size, packed sequence length, and query head count. KV heads must divide the degree or be divisible by it. For DFlash and DSpark, `--max-anchors` must also be divisible by the degree. With FSDP, parameters are sharded across the remaining data-parallel dimension.
+
 - **`--gradient-checkpointing`** (flag) Enable gradient checkpointing on decoder layers to save activation memory at the cost of ~30-50% slower backward. Each decoder layer's forward is checkpointed: only the layer input is saved for backward; intermediate activations (MLP, attention) are recomputed. Saves ~10 GB for a 5-layer DSpark model with 32K sequence length. Recommended for 32K+ sequence lengths or large `--max-anchors`.
 
 ### Training Arguments
@@ -181,7 +183,7 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 ### Attention Backend Arguments
 
-- **`--draft-attn-impl`** (str, default: `"simple_flex_attention"`) Attention implementation for draft layers. Options: `simple_flex_attention`, `sdpa`, `eager`. Use `sdpa` or `eager` on hardware where flex attention is unavailable (e.g. Ascend NPU). Applies to Eagle3, P-EAGLE, and DFlash-family models. Not supported for MTP.
+- **`--draft-attn-impl`** (str, default: `"simple_flex_attention"`) Attention implementation for draft layers. Options: `simple_flex_attention`, `sdpa`, `eager`. For Ulysses SP, select `simple_flex_attention`, which dispatches to a separate packed attention implementation on Ascend. Applies to Eagle3, P-EAGLE, and DFlash-family models. Not supported for MTP.
 
 ### DFlash-Specific Arguments
 

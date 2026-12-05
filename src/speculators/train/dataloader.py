@@ -18,7 +18,12 @@ from speculators.train.data import (
     ArrowDataset,
     SpeculatorsDataset,
 )
-from speculators.train.distributed import get_dp_rank, get_dp_size
+from speculators.train.distributed import (
+    get_dp_rank,
+    get_dp_size,
+    get_sp_rank,
+    get_sp_size,
+)
 from speculators.train.distributed_batch_sampler import (
     MultipackDistributedBatchSamplerV2,
 )
@@ -69,6 +74,18 @@ def identity_fn(x):
     return x
 
 
+class SharedOnlineDataLoader(DataLoader):
+    """Only the SP leader fetches and generates records for the group's sampler."""
+
+    def __iter__(self):
+        try:
+            local = iter(super().__iter__()) if get_sp_rank() == 0 else None
+            for _ in range(len(self)):
+                yield next(local) if local is not None else None
+        except Exception as error:  # noqa: BLE001 - propagate before collectives
+            yield f"{type(error).__name__}: {error}"
+
+
 def _setup_dataloader(
     dataset: SpeculatorsDataset,
     total_seq_len: int,
@@ -77,6 +94,7 @@ def _setup_dataloader(
     max_batches: int | None = None,
     seed: int = 0,
     pin_device: bool = True,
+    share_online_batch: bool = False,
 ) -> DataLoader:
     batch_sampler = MultipackDistributedBatchSamplerV2(
         batch_max_length=total_seq_len,
@@ -86,8 +104,11 @@ def _setup_dataloader(
         seed=seed,
         max_batches=max_batches,
     )
+    loader_class = SharedOnlineDataLoader if share_online_batch else DataLoader
+    if share_online_batch and get_sp_rank() != 0:
+        num_workers = 0
     use_workers = num_workers > 0
-    return DataLoader(
+    return loader_class(
         dataset,
         batch_sampler=batch_sampler,
         num_workers=num_workers,
@@ -200,6 +221,7 @@ def create_train_val_loaders(
 
     # FileTransfer workers load hidden states to CPU only.
     pin_device = not isinstance(source_transfer, FileTransfer)
+    share_online_batch = on_missing == "generate" and get_sp_size() > 1
     train_loader = _setup_dataloader(
         train_dataset,
         total_seq_len,
@@ -208,6 +230,7 @@ def create_train_val_loaders(
         max_batches=max_train_batches,
         seed=seed,
         pin_device=pin_device,
+        share_online_batch=share_online_batch,
     )
     val_loader = _setup_dataloader(
         val_dataset,
@@ -215,6 +238,7 @@ def create_train_val_loaders(
         num_workers=num_workers,
         prefetch_factor=prefetch_factor,
         pin_device=pin_device,
+        share_online_batch=share_online_batch,
     )
 
     return train_loader, val_loader

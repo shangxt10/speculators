@@ -181,6 +181,7 @@ def test_mid_epoch_checkpoint_saves_training_state(
             "epoch": 0,
             "local_step": step_interval,
             "global_step": step_interval,
+            "dp_size": 1,
             "gradient_accumulation_steps": 1,
         }
         assert state == expected
@@ -624,3 +625,20 @@ def test_accumulation_resume_matches_large_batch_update(
         assert record["train"]["plain_metric"] == pytest.approx(values.mean().item())
         assert record["train"]["error_records"] == pytest.approx(values.mean().item())
     torch.testing.assert_close(model.weight, reference_weight)
+
+
+@pytest.mark.parametrize("checkpoint_dp", [None, 4])
+def test_mid_epoch_resume_rejects_unknown_or_changed_dp(
+    tmp_path, monkeypatch, trained_steps, checkpoint_dp
+):
+    path = tmp_path / "0" / "training_state.json"
+    path.parent.mkdir()
+    state = {"epoch": 0, "local_step": 2, "global_step": 2}
+    if checkpoint_dp is not None:
+        state["dp_size"] = checkpoint_dp
+    path.write_text(json.dumps(state))
+    trainer = _make_trainer(str(tmp_path), trained_steps=trained_steps)
+    trainer.resume_from_checkpoint = True
+    monkeypatch.setattr("speculators.train.trainer.get_dp_size", lambda: 2)
+    with pytest.raises(ValueError, match="Cannot resume mid-epoch.*different DP size"):
+        trainer.setup_trainer()

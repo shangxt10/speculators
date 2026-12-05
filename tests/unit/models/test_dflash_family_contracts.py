@@ -183,7 +183,21 @@ def assert_report_close(actual, expected):
 def test_legacy_recipe_numerical_contract(recipe, sample_from_anchor):
     reference = json.loads(REFERENCE_PATH.read_text())
     assert reference["revision"] == REFERENCE_REVISION
-    actual = contract_report(recipe, sample_from_anchor)
+    model = make_contract_model(recipe, sample_from_anchor)
+    prepare = model.prepare_backbone_inputs
+
+    def legacy_layout(hidden_states, input_ids, loss_mask, *args):
+        inputs, layout = prepare(hidden_states, input_ids, loss_mask, *args)
+        # The historical fixture uses three valid anchors and was recorded
+        # before the document boundary fix. Exercise the rest of its forward
+        # and backward contract with the same supervised slots.
+        legacy_mask = loss_mask[:, layout.block_positions]
+        if not sample_from_anchor:
+            legacy_mask[:, :: layout.block_size] = 0
+        return inputs, layout._replace(loss_mask=legacy_mask)
+
+    with patch.object(model, "prepare_backbone_inputs", legacy_layout):
+        actual = contract_report(recipe, sample_from_anchor, model=model)
     expected = reference["recipes"][f"{recipe}:{sample_from_anchor}"]
     if recipe == "dflash2":
         # The old accuracy counted unary predictions. The selector tests cover

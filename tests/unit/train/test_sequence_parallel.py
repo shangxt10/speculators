@@ -1,10 +1,14 @@
 """Unit tests for Ulysses sequence parallelism utilities."""
 
+from collections import deque
+from typing import Any
+
 import pytest
 import torch
 
 from speculators.train.sequence_parallel import (
     maybe_replicate_kv_heads,
+    share_online_sp_batch,
     split_batch_for_sp,
 )
 
@@ -177,3 +181,76 @@ def test_packed_attention_tile_matches_dense_forward_and_backward(groups):
         strict=True,
     ):
         torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("split_batch", [False, True])
+def test_share_online_batch_keeps_local_context_and_one_recovery_record(
+    monkeypatch, split_batch
+):
+    from speculators.train import distributed  # noqa: PLC0415
+    from speculators.train.recovery import (  # noqa: PLC0415
+        RECOVERY_METADATA_KEY,
+        RecoveryMetadata,
+    )
+
+    rank = 0
+    sent: deque[torch.Tensor] = deque()
+    broadcasts: deque[torch.Tensor] = deque()
+    header = None
+
+    def broadcast_header(payload, **_kwargs):
+        nonlocal header
+        if rank == 0:
+            error, shapes, fields = payload[0]
+            header = (error, shapes.copy(), fields.copy())
+        else:
+            payload[0] = header
+
+    def broadcast_value(value, **_kwargs):
+        if rank == 0:
+            broadcasts.append(value.clone())
+        else:
+            value.copy_(broadcasts.popleft())
+
+    monkeypatch.setattr(distributed, "get_sp_group", object)
+    monkeypatch.setattr(distributed, "get_sp_size", lambda: 2)
+    monkeypatch.setattr(distributed, "get_sp_rank", lambda: rank)
+    monkeypatch.setattr(torch.distributed, "get_global_rank", lambda _, local: local)
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", broadcast_header)
+    monkeypatch.setattr(torch.distributed, "broadcast", broadcast_value)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        torch.distributed, "send", lambda value, **kwargs: sent.append(value.clone())
+    )
+    monkeypatch.setattr(
+        torch.distributed, "recv", lambda value, **kwargs: value.copy_(sent.popleft())
+    )
+    batch: dict[str, Any] = {
+        "hidden_states": torch.arange(48).reshape(1, 8, 6),
+        "input_ids": torch.arange(8)[None],
+        "document_ids": torch.zeros(1, 8, dtype=torch.long),
+        "error_records": 1,
+        RECOVERY_METADATA_KEY: RecoveryMetadata(failure_count=1),
+    }
+    device = torch.device("cpu")
+    shards = {
+        "split_batch": split_batch,
+        "shard_context": not split_batch,
+        "lookahead": 2,
+    }
+    leader = share_online_sp_batch(batch, device, **shards)
+    rank = 1
+    follower = share_online_sp_batch(None, device, **shards)
+    torch.testing.assert_close(leader["hidden_states"], batch["hidden_states"][:, :4])
+    torch.testing.assert_close(follower["hidden_states"], batch["hidden_states"][:, 4:])
+    torch.testing.assert_close(follower["document_ids"], batch["document_ids"])
+    assert follower["error_records"] == 1
+    assert RECOVERY_METADATA_KEY in leader
+    assert RECOVERY_METADATA_KEY not in follower
+    if split_batch:
+        torch.testing.assert_close(leader["input_ids"], batch["input_ids"][:, :6])
+        torch.testing.assert_close(follower["input_ids"], batch["input_ids"][:, 4:])
+    else:
+        torch.testing.assert_close(follower["input_ids"], batch["input_ids"])
+    assert not sent
+    assert not broadcasts

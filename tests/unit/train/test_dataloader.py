@@ -134,3 +134,14 @@ def test_loaders_pin_workers_unless_transfer_loads_to_cpu(
     )
 
     assert setup_calls == [expected_pin, expected_pin]
+
+
+def test_shared_online_loader_does_not_read_dataset_on_follower(monkeypatch):
+    dataset = Mock(approx_lengths=[2, 2])
+    monkeypatch.setattr(dataloader, "get_sp_rank", lambda: 1)
+    loader = dataloader._setup_dataloader(
+        dataset, total_seq_len=4, num_workers=2, share_online_batch=True
+    )
+    assert loader.num_workers == 0
+    assert list(loader) == [None] * len(loader)
+    assert dataset.mock_calls == []

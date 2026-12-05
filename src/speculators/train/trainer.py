@@ -30,9 +30,11 @@ from speculators.train.checkpointer import (
     DistributedCheckpointer,
     SingleGPUCheckpointer,
 )
+from speculators.train.dataloader import SharedOnlineDataLoader
 from speculators.train.distributed import (
     apply_fully_sharded,
     get_dp_group,
+    get_dp_size,
     get_local_rank,
     get_rank,
     get_sp_group,
@@ -44,7 +46,10 @@ from speculators.train.distributed import (
 from speculators.train.graceful_shutdown import with_graceful_shutdown
 from speculators.train.optimizers import build_optimizers
 from speculators.train.recovery import BatchRecoveryCoordinator
-from speculators.train.sequence_parallel import split_batch_for_sp
+from speculators.train.sequence_parallel import (
+    share_online_sp_batch,
+    split_batch_for_sp,
+)
 from speculators.train.utils import normalize_counted_metrics
 
 root_logger = logging.getLogger("speculators")
@@ -367,6 +372,7 @@ class Trainer:
                 "epoch": epoch,
                 "local_step": local_step,
                 "global_step": self.global_step,
+                "dp_size": get_dp_size(),
                 "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
             }
             p = self._training_state_path(epoch)
@@ -409,6 +415,14 @@ class Trainer:
                     and state.get("local_step", 0) > 0  # 0 means end-of-epoch
                 )
                 if is_mid_epoch:
+                    saved_dp_size = state.get("dp_size")
+                    if saved_dp_size != get_dp_size():
+                        raise ValueError(
+                            "Cannot resume mid-epoch with an unknown or different "
+                            f"DP size (checkpoint={saved_dp_size}, "
+                            f"current={get_dp_size()}). "
+                            "Resume from an end-of-epoch checkpoint instead."
+                        )
                     # Resume within the same epoch from the exact step.
                     self.current_epoch = state["epoch"]
                     self._resume_local_step = state["local_step"]
@@ -722,6 +736,15 @@ class Trainer:
                 "Sequence-parallel ranks loaded different packed batches"
             )
 
+    def _share_online_batch(self, batch, call_kwargs):
+        return share_online_sp_batch(
+            batch,
+            torch.device(self.device_type, self.local_rank),
+            split_batch=self._sp_splits_batch,
+            shard_context=self._sp_shards_context,
+            lookahead=max(0, (call_kwargs or {}).get("ttt_steps", 3) - 1),
+        )
+
     def _move_batch_to_device(self, batch, call_kwargs):
         device = torch.device(self.device_type, self.local_rank)
         sp_size = get_sp_size()
@@ -780,6 +803,7 @@ class Trainer:
             total=remaining_steps, desc=f"Epoch {epoch}", disable=self.rank != 0
         )
         accumulated: dict[str, torch.Tensor] = {}
+        shared_online = isinstance(train_loader, SharedOnlineDataLoader)
         batches = iter(
             islice(
                 train_loader, batches_to_discard, batches_to_discard + remaining_steps
@@ -803,6 +827,8 @@ class Trainer:
                 and self.global_step + 1 >= self.config.max_steps
             )
             timer.mark("queue")
+            if shared_online:
+                batch = self._share_online_batch(batch, self.config.train_call_kwargs)
             recovery.consume(
                 batch,
                 synchronize=_should_sync_recovery(
@@ -812,7 +838,11 @@ class Trainer:
                 ),
             )
             timer.mark("pre_h2d")
-            gpu_batch = self._move_batch_to_device(batch, self.config.train_call_kwargs)
+            gpu_batch = (
+                batch
+                if shared_online
+                else self._move_batch_to_device(batch, self.config.train_call_kwargs)
+            )
 
             timer.mark("fetch")
             # DDP requires both forward and backward inside no_sync.
@@ -918,19 +948,29 @@ class Trainer:
         # move for an unchanged model and checkpoint_best would compare epochs on
         # different batches.
         val_loader = self.val_loader
+        shared_online = isinstance(val_loader, SharedOnlineDataLoader)
         if self.rank == 0:
             val_loader = tqdm(val_loader, desc=f"Epoch {epoch}")  # type: ignore[assignment]
 
         accumulated: dict[str, torch.Tensor] = {}
         num_batches = len(val_loader)
         recovery = BatchRecoveryCoordinator("validation")
-        for i, batch in enumerate(val_loader):
+        for i, local_batch in enumerate(val_loader):
             self._maybe_val_sync(i)
+            batch = (
+                self._share_online_batch(local_batch, self.config.val_call_kwargs)
+                if shared_online
+                else local_batch
+            )
             recovery.consume(
                 batch,
                 synchronize=_should_sync_recovery(i, num_batches - 1),
             )
-            gpu_batch = self._move_batch_to_device(batch, self.config.val_call_kwargs)
+            gpu_batch = (
+                batch
+                if shared_online
+                else self._move_batch_to_device(batch, self.config.val_call_kwargs)
+            )
 
             with torch.autocast(
                 self.device_type, dtype=self.config.hidden_states_dtype

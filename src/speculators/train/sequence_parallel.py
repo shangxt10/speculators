@@ -6,6 +6,8 @@ for distributing packed sequences across SP ranks.
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
@@ -125,22 +127,106 @@ def split_batch_for_sp(
             and isinstance(tensor, torch.Tensor)
             and tensor.dim() >= _MIN_SPLIT_NDIM
         ):
-            seq_len = tensor.shape[1]
-            if seq_len % sp_size != 0:
-                raise ValueError(
-                    f"Sequence length ({seq_len}) of '{key}' must be "
-                    f"divisible by sp_size ({sp_size})"
-                )
-            chunk_size = seq_len // sp_size
-            start = sp_rank * chunk_size
-            end = start + chunk_size
-            if key in {"input_ids", "loss_mask", "verifier_last_hidden_states"}:
-                end += lookahead
+            start, end = _sp_slice(key, tensor.shape[1], sp_rank, sp_size, lookahead)
             out[key] = tensor[:, start:end].contiguous()
         else:
             out[key] = tensor
 
     return out
+
+
+def _sp_slice(
+    key: str, seq_len: int, sp_rank: int, sp_size: int, lookahead: int
+) -> tuple[int, int]:
+    if seq_len % sp_size:
+        raise ValueError(
+            f"Sequence length ({seq_len}) of '{key}' must be divisible "
+            f"by sp_size ({sp_size})"
+        )
+    chunk_size = seq_len // sp_size
+    start = sp_rank * chunk_size
+    end = start + chunk_size
+    if key in {"input_ids", "loss_mask", "verifier_last_hidden_states"}:
+        end = min(end + lookahead, seq_len)
+    return start, end
+
+
+def share_online_sp_batch(
+    batch: dict[str, Any] | str | None,
+    device: torch.device,
+    *,
+    split_batch: bool,
+    shard_context: bool,
+    lookahead: int,
+) -> dict[str, Any]:
+    """Distribute one leader's batch while transferring only local input shards."""
+    from speculators.train.distributed import (  # noqa: PLC0415
+        get_sp_group,
+        get_sp_rank,
+        get_sp_size,
+    )
+    from speculators.train.recovery import RECOVERY_METADATA_KEY  # noqa: PLC0415
+
+    group = get_sp_group()
+    if group is None:
+        raise RuntimeError("Sequence parallel process group was not initialized")
+    sp_rank, sp_size = get_sp_rank(), get_sp_size()
+    src = dist.get_global_rank(group, 0)
+    tensors = {}
+    fields = {}
+    error = batch if isinstance(batch, str) else None
+    if isinstance(batch, dict):
+        tensors = {
+            key: val for key, val in batch.items() if isinstance(val, torch.Tensor)
+        }
+        fields = {key: val for key, val in batch.items() if key not in tensors}
+    elif sp_rank == 0 and error is None:
+        error = "SP leader did not produce an online batch"
+
+    headers = {key: (value.shape, value.dtype) for key, value in tensors.items()}
+    payload: list[Any] = [(error, headers, fields) if sp_rank == 0 else None]
+    dist.broadcast_object_list(payload, src=src, group=group, device=device)
+    error, headers, fields = payload[0]
+    failed = torch.tensor(int(error is not None), dtype=torch.int32, device=device)
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+    if failed.item():
+        raise RuntimeError(error or "An SP leader failed while reading an online batch")
+
+    if sp_rank != 0:
+        fields.pop(RECOVERY_METADATA_KEY, None)  # count one failure per logical batch
+    for key, (shape, dtype) in headers.items():
+        sharded = len(shape) >= _MIN_SPLIT_NDIM and (
+            (split_batch and key in _SPLIT_KEYS)
+            or (shard_context and key == "hidden_states")
+        )
+        if not sharded:
+            value = (
+                tensors[key].to(device, non_blocking=True).contiguous()
+                if sp_rank == 0
+                else torch.empty(shape, dtype=dtype, device=device)
+            )
+            dist.broadcast(value, src=src, group=group)
+            fields[key] = value
+            continue
+
+        if sp_rank == 0:
+            # Send peer shards first so the leader only stages one slice at a time.
+            for owner in range(1, sp_size):
+                start, end = _sp_slice(key, shape[1], owner, sp_size, lookahead)
+                value = tensors[key][:, start:end].to(device).contiguous()
+                dist.send(value, dst=dist.get_global_rank(group, owner), group=group)
+                del value
+            start, end = _sp_slice(key, shape[1], 0, sp_size, lookahead)
+            fields[key] = (
+                tensors[key][:, start:end].to(device, non_blocking=True).contiguous()
+            )
+        else:
+            start, end = _sp_slice(key, shape[1], sp_rank, sp_size, lookahead)
+            fields[key] = torch.empty(
+                (shape[0], end - start, *shape[2:]), dtype=dtype, device=device
+            )
+            dist.recv(fields[key], src=src, group=group)
+    return fields
 
 
 # ---------------------------------------------------------------------------

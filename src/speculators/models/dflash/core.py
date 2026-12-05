@@ -543,15 +543,22 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             anchor_positions, self.block_size
         )  # shape: [num_anchors*block_size]
 
-        aligned_loss_mask = loss_mask.clone()[:, anchored_block_indices]
-        # shape: [1, num_anchors*block_size]
-
-        # zero out any padded anchor blocks
-        aligned_loss_mask = aligned_loss_mask * (
-            anchor_valid.repeat_interleave(self.block_size)
-            .unsqueeze(0)
-            .to(aligned_loss_mask.dtype)
-        )  # shape: [1, num_anchors*block_size]
+        anchor_docs = document_ids[:, anchor_positions].repeat_interleave(
+            self.block_size, dim=1
+        )
+        slot_docs = document_ids[:, anchored_block_indices]
+        # DSpark samples the next token from verifier logits at the slot.
+        # The source of that next token must also be in the anchor document.
+        target_docs = document_ids[
+            :, anchored_block_indices + int(self.config.sample_from_anchor)
+        ]
+        valid_slots = (
+            anchor_valid.repeat_interleave(self.block_size).unsqueeze(0)
+            & (anchor_docs >= 0)
+            & (slot_docs == anchor_docs)
+            & (target_docs == anchor_docs)
+        )
+        aligned_loss_mask = loss_mask[:, anchored_block_indices] * valid_slots
 
         # For sample_from_anchor=False, mask slot 0 (anchor) since it's not trained
         if not self.config.sample_from_anchor:
