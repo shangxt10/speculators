@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import logging
 import os
+from importlib.util import find_spec
 
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
 logger = logging.getLogger("speculators")
@@ -33,6 +35,7 @@ _dp_rank: int = 0
 
 _sp_group: ProcessGroup | None = None
 _dp_group: ProcessGroup | None = None
+_device_mesh: DeviceMesh | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -80,6 +83,10 @@ def get_dp_rank() -> int:
     return _dp_rank
 
 
+def get_device_mesh() -> DeviceMesh | None:
+    return _device_mesh
+
+
 # ---------------------------------------------------------------------------
 # Initialization
 # ---------------------------------------------------------------------------
@@ -92,6 +99,7 @@ def _init_sp_process_groups(rank: int, world_size: int, sp_size: int) -> None:
     DP groups use strided ranks (e.g. sp_size=2, world_size=4: {0,2}, {1,3}).
     """
     global _sp_group, _dp_group, _sp_size, _sp_rank, _dp_size, _dp_rank  # noqa: PLW0603
+    global _device_mesh  # noqa: PLW0603
 
     if sp_size <= 0:
         raise ValueError(f"sp_size must be positive, got {sp_size}")
@@ -103,29 +111,27 @@ def _init_sp_process_groups(rank: int, world_size: int, sp_size: int) -> None:
 
     dp_size = world_size // sp_size
 
-    sp_group = None
-    for i in range(dp_size):
-        sp_ranks = list(range(i * sp_size, (i + 1) * sp_size))
-        pg = dist.new_group(sp_ranks)
-        if rank in sp_ranks:
-            sp_group = pg
-
-    dp_group = None
-    for i in range(sp_size):
-        dp_ranks = list(range(i, world_size, sp_size))
-        pg = dist.new_group(dp_ranks)
-        if rank in dp_ranks:
-            dp_group = pg
-
-    if sp_group is None or dp_group is None:
-        raise RuntimeError("Failed to initialize SP/DP process groups")
-
-    _sp_group = sp_group
-    _dp_group = dp_group
     _sp_size = sp_size
     _sp_rank = rank % sp_size
     _dp_size = dp_size
     _dp_rank = rank // sp_size
+    _device_mesh = None
+    _sp_group = None
+    _dp_group = dist.group.WORLD
+    if sp_size > 1:
+        accelerator = torch.accelerator.current_accelerator()
+        device_type = accelerator.type if accelerator is not None else "cpu"
+        _device_mesh = init_device_mesh(
+            device_type, (dp_size, sp_size), mesh_dim_names=("dp", "sp")
+        )
+        _dp_group = _device_mesh.get_group("dp")
+        _sp_group = _device_mesh.get_group("sp")
+    else:
+        # Preserve the singleton SP group exposed to distributed callers.
+        for sp_rank in range(world_size):
+            group = dist.new_group([sp_rank])
+            if rank == sp_rank:
+                _sp_group = group
 
 
 def maybe_setup_distributed(sp_size: int = 1) -> None:
@@ -148,12 +154,15 @@ def maybe_setup_distributed(sp_size: int = 1) -> None:
     if not distributed:
         return
 
+    if find_spec("torch_npu") is not None:
+        import torch_npu  # type: ignore[import-not-found]  # noqa: F401, PLC0415
+
     torch.accelerator.set_device_index(local_rank)
     acc = torch.accelerator.current_accelerator()
     if acc is None:
         raise ValueError("No accelerator found")
     backend = torch.distributed.get_default_backend_for_device(acc)
-    dist.init_process_group(backend, device_id=local_rank)
+    dist.init_process_group(backend, device_id=torch.device(acc.type, local_rank))
 
     _rank = dist.get_rank()
     _world_size = dist.get_world_size()
@@ -171,7 +180,7 @@ def maybe_destroy_distributed() -> None:
     """Destroy the distributed process group if using distributed training."""
     global _is_distributed, _local_rank, _rank, _world_size  # noqa: PLW0603
     global _sp_size, _sp_rank, _dp_size, _dp_rank  # noqa: PLW0603
-    global _sp_group, _dp_group  # noqa: PLW0603
+    global _sp_group, _dp_group, _device_mesh  # noqa: PLW0603
 
     if not _is_distributed:
         return
@@ -192,6 +201,7 @@ def maybe_destroy_distributed() -> None:
     _dp_rank = 0
     _sp_group = None
     _dp_group = None
+    _device_mesh = None
 
 
 def _frozen_params(model: torch.nn.Module) -> set[torch.nn.Parameter]:
@@ -210,7 +220,8 @@ def apply_fully_sharded(
     Model should be validated with SpeculatorModel.verify_training_compatible()
     before calling this function. With replicate_frozen=True, frozen parameters
     stay replicated on each rank instead of being sharded and all-gathered.
-    This trades per-rank memory for reduced communication.
+    This trades per-rank memory for reduced communication. With SP, state
+    is sharded across the DP dimension.
     """
     mp_policy = MixedPrecisionPolicy(
         param_dtype=param_dtype,
@@ -225,10 +236,13 @@ def apply_fully_sharded(
             len(ignored_params),
         )
 
+    dp_mesh = _device_mesh["dp"] if _device_mesh is not None else None
     for layer in model.layers:  # type: ignore[union-attr]
-        fully_shard(layer, mp_policy=mp_policy, ignored_params=ignored_params)
+        fully_shard(
+            layer, mesh=dp_mesh, mp_policy=mp_policy, ignored_params=ignored_params
+        )
 
-    fully_shard(model, mp_policy=mp_policy, ignored_params=ignored_params)
+    fully_shard(model, mesh=dp_mesh, mp_policy=mp_policy, ignored_params=ignored_params)
 
     if ignored_params:
         # FSDP does not move ignored parameters. Keep the model on one device
@@ -243,3 +257,17 @@ def apply_fully_sharded(
                     param.data = param.data.to(device=device)
 
     return model
+
+
+def synchronize_sp_gradients(model: torch.nn.Module) -> None:
+    """Sum SP contributions after DP reduction and gradient accumulation."""
+    if _sp_size <= 1:
+        return
+
+    from torch.distributed.tensor import DTensor  # noqa: PLC0415
+
+    for param in model.parameters():
+        grad = param.grad
+        if grad is not None:
+            local_grad = grad.to_local() if isinstance(grad, DTensor) else grad
+            dist.all_reduce(local_grad, group=_sp_group)

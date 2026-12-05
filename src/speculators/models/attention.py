@@ -18,6 +18,7 @@ from torch.nn.attention.flex_attention import (
 from torch.nn.attention.flex_attention import (
     create_mask as _create_mask,
 )
+from torch.utils.checkpoint import checkpoint
 from transformers.modeling_utils import AttentionInterface
 
 from speculators.models.utils import conditional_torch_compile
@@ -29,6 +30,8 @@ _compiled_flex_attention = conditional_torch_compile(flex_attention)
 # inductor's default flex backward tiles for head_dim > 128 need ~112 KB.
 _LOW_SHARED_MEMORY_BYTES = 128 * 1024
 _MAX_DEFAULT_TILE_HEAD_DIM = 128
+_NPU_FUSED_MAX_KV_LENGTH = 32768
+_NPU_TILE_MAX_SCORES = 8 * 1024 * 1024
 _LOW_SHARED_MEMORY_KERNEL_OPTIONS = {
     "bwd_BLOCK_M1": 32,
     "bwd_BLOCK_N1": 32,
@@ -82,10 +85,12 @@ def flex_attention_forward(
     scaling: float | None = None,
     **_kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Shared flex attention forward implementation.
+    """Shared flex attention forward with optional Ulysses sequence parallelism.
 
-    This function is used by both EAGLE3 and DFlash attention mechanisms to avoid
-    code duplication and ensure consistent behavior.
+    When ``sp_size > 1``, Q/K/V are transposed via all-to-all from
+    sequence-parallel layout ``(B, H, S_local, D)`` to head-parallel
+    layout ``(B, H/sp, S_full, D)`` before attention, and the output
+    is transposed back afterwards.
 
     Args:
         module: The attention module (unused but required for interface compatibility).
@@ -100,27 +105,135 @@ def flex_attention_forward(
         Tuple of (attention_output, None) where attention_output has shape
         (batch, seq_len, num_heads, head_dim) and None represents no attention weights.
     """
-    num_query_heads = query.shape[1]
-    num_key_value_heads = key.shape[1]
-    enable_gqa = num_query_heads != num_key_value_heads
+    from speculators.train.distributed import get_sp_group, get_sp_size  # noqa: PLC0415
+    from speculators.train.sequence_parallel import (  # noqa: PLC0415
+        maybe_replicate_kv_heads,
+        ulysses_gather,
+        ulysses_scatter,
+    )
 
-    query = query.contiguous()
-    key = key.contiguous()
-    value = value.contiguous()
+    sp_size = get_sp_size()
+    use_sp = sp_size > 1
 
-    flex_attention_output = _compiled_flex_attention(
+    if use_sp:
+        sp_group = get_sp_group()
+        if sp_group is None:
+            raise RuntimeError(
+                "SP group did not initialize for sequence parallelism, \
+                something went wrong!"
+            )
+
+        key, value = maybe_replicate_kv_heads(key, value, sp_size)
+
+        q_len = query.shape[2]
+        kv_len = key.shape[2]
+
+        query = ulysses_scatter(query, sp_group, sp_size)
+
+        if kv_len > q_len:
+            # KV cache from TTT: K/V = [step0_local | step1_local | ...].
+            # Scatter each step separately so the result is
+            # [step0_full | step1_full | ...] matching the extended mask.
+            k_parts = key.split(q_len, dim=2)
+            v_parts = value.split(q_len, dim=2)
+            key = torch.cat(
+                [ulysses_scatter(k, sp_group, sp_size) for k in k_parts], dim=2
+            )
+            value = torch.cat(
+                [ulysses_scatter(v, sp_group, sp_size) for v in v_parts], dim=2
+            )
+        else:
+            key = ulysses_scatter(key, sp_group, sp_size)
+            value = ulysses_scatter(value, sp_group, sp_size)
+
+    attention_output = run_flex_attention(query, key, value, attention_mask, scaling)
+
+    if use_sp:
+        attention_output = ulysses_gather(attention_output, sp_group, sp_size)  # type: ignore[arg-type]
+
+    attention_output = attention_output.transpose(1, 2).contiguous()
+    return attention_output, None
+
+
+def run_flex_attention(query, key, value, attention_mask, scaling):
+    """Run packed attention on tensors already laid out by head."""
+    query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
+    if query.device.type == "npu":
+        mask_mod = getattr(attention_mask, "mask_mod", attention_mask)
+        return _npu_packed_attention(query, key, value, mask_mod, scaling)
+
+    return _compiled_flex_attention(
         query,
         key,
         value,
         score_mod=None,
         block_mask=attention_mask,
-        enable_gqa=enable_gqa,
+        enable_gqa=query.shape[1] != key.shape[1],
         scale=scaling,
         kernel_options=flex_kernel_options(query.device, query.shape[-1]),
     )
-    attention_output: torch.Tensor = flex_attention_output
-    attention_output = attention_output.transpose(1, 2).contiguous()
-    return attention_output, None
+
+
+@torch.compiler.disable
+def _npu_packed_attention(query, key, value, mask_mod, scaling):
+    """Fuse attention over bounded query tiles and recompute masks in backward."""
+    import torch_npu  # type: ignore[import-not-found]  # noqa: PLC0415
+
+    if scaling is None:
+        scaling = query.shape[-1] ** -0.5
+    kv_indices = torch.arange(key.shape[2], device=key.device)
+    scores_per_query = query.shape[0] * query.shape[1] * key.shape[2]
+    tile_size = min(128, max(16, (_NPU_TILE_MAX_SCORES // scores_per_query) // 16 * 16))
+
+    def attend(q, k, v, start):
+        allowed = None
+        if mask_mod is not None:
+            q_indices = torch.arange(start, start + q.shape[2], device=q.device)
+            allowed = mask_mod(0, 0, q_indices[:, None], kv_indices[None, :])
+        # The BNSD kernel on some CANN releases supports only aligned
+        # lengths up to 32K. Keep the same bounded query tile for other shapes.
+        if (
+            k.shape[2] <= _NPU_FUSED_MAX_KV_LENGTH
+            and k.shape[2] % 16 == 0
+            and q.shape[2] % 16 == 0
+            and q.shape[-1] in (64, 80, 96, 120, 128, 256)
+        ):
+            return torch_npu.npu_fusion_attention(
+                q.contiguous(),
+                k,
+                v,
+                q.shape[1],
+                "BNSD",
+                atten_mask=None if allowed is None else ~allowed,
+                scale=scaling,
+                keep_prob=1.0,
+                sparse_mode=0,
+            )[0]
+        return _attention_tile(q, k, v, allowed, scaling)
+
+    return torch.cat(
+        [
+            checkpoint(attend, q, key, value, i * tile_size, use_reentrant=False)
+            for i, q in enumerate(query.split(tile_size, dim=2))
+        ],
+        dim=2,
+    )
+
+
+def _attention_tile(query, key, value, allowed, scaling):
+    """Compute one exact attention tile for unsupported fused-kernel shapes."""
+    batch, heads, length, dim = query.shape
+    kv_heads = key.shape[1]
+    groups = heads // kv_heads
+    # Broadcast K/V across query groups without replicating their storage.
+    grouped_query = query.reshape(batch, kv_heads, groups * length, dim)
+    scores = torch.matmul(grouped_query, key.transpose(-1, -2)).float() * scaling
+    scores = scores.reshape(batch, heads, length, key.shape[2])
+    if allowed is not None:
+        scores = scores.masked_fill(~allowed, -torch.inf)
+    probabilities = torch.softmax(scores, dim=-1).to(value.dtype)
+    grouped_probs = probabilities.reshape(batch, kv_heads, groups * length, -1)
+    return torch.matmul(grouped_probs, value).reshape(batch, heads, length, dim)
 
 
 def create_float_mask(
@@ -163,3 +276,16 @@ def block_mask_to_dense_attention_mask(
 # Singleton registry for attention functions (shared across all models)
 ALL_ATTENTION_FUNCTIONS = AttentionInterface()
 ALL_ATTENTION_FUNCTIONS.register("simple_flex_attention", flex_attention_forward)
+
+
+def _dflash_flex_attention_forward(*args, **kwargs):
+    from speculators.train.sequence_parallel import (  # noqa: PLC0415
+        dflash_flex_attention_forward,
+    )
+
+    return dflash_flex_attention_forward(*args, **kwargs)
+
+
+ALL_ATTENTION_FUNCTIONS.register(
+    "dflash_flex_attention", _dflash_flex_attention_forward
+)

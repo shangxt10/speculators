@@ -22,6 +22,7 @@ from speculators.losses import (
     compound_loss,
     dflash_loss_decay,
 )
+from speculators.losses.utils import reduce_masked_loss
 from speculators.models.dflash.utils import block_positions_and_loss_decay
 from speculators.models.metrics import (
     compute_analytical_block_acceptance,
@@ -31,8 +32,6 @@ from speculators.models.metrics import (
 __all__ = [
     "compute_metrics",
 ]
-
-_EPS = 1e-8
 
 
 def _masked_decayed_mean(
@@ -48,8 +47,7 @@ def _masked_decayed_mean(
         weighted = weighted * decay_fn(
             pos_idx.to(weighted.dtype), elementwise_loss=elementwise
         )
-    denominator = loss_mask.sum(dim=1) + _EPS
-    return (weighted.sum(dim=1) / denominator).mean()
+    return reduce_masked_loss(weighted, loss_mask)
 
 
 def compute_confidence_loss_and_metrics(

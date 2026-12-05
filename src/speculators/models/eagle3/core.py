@@ -149,18 +149,22 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
         """Target layer IDs for auxiliary hidden states."""
         return self.config.eagle_aux_hidden_state_layer_ids
 
-    def _build_attn_mask(self, doc_ids_1d, seq_len, device, sliding_window=None):
+    def _build_attn_mask(
+        self, doc_ids_1d, seq_len, device, sliding_window=None, *, kv_len=None
+    ):
         mask_mod = create_combined_mask_mod(
             doc_ids_1d,
             seq_len,
             sliding_window=sliding_window,
         )
+        if device.type == "npu" and self._attn_impl == "simple_flex_attention":
+            return mask_mod
         return self._create_mask_fn(
             mask_mod,
             B=None,
             H=None,
             Q_LEN=seq_len,
-            KV_LEN=seq_len,
+            KV_LEN=seq_len if kv_len is None else kv_len,
             device=device,
         )
 
@@ -194,14 +198,25 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
         loss_config: LossConfig | None = None,
         **kwargs,
     ):
+        from speculators.train.distributed import (  # noqa: PLC0415
+            get_sp_rank,
+            get_sp_size,
+        )
+
         device = hidden_states.device
-        total_seq_len = hidden_states.shape[1]
+        # With Ulysses SP, hidden_states is split but document_ids is full.
+        local_seq_len = hidden_states.shape[1]
+        total_seq_len = document_ids.shape[1]
 
         if position_ids is None:
-            position_ids = 1 + torch.arange(
-                total_seq_len, dtype=torch.long, device=device
-            ).unsqueeze(0)
-            # shape: [1, total_seq_len]
+            position_ids = (
+                1
+                + get_sp_rank() * local_seq_len
+                + torch.arange(
+                    local_seq_len, dtype=torch.long, device=device
+                ).unsqueeze(0)
+            )
+            # shape: [1, local_seq_len]
 
         past_key_values = DynamicCache()
 
@@ -232,7 +247,7 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
                 dim=-1,
             )
         hidden_states = self.fc(hidden_states)
-        # shape: [1, total_seq_len, hidden_size]
+        # shape: [1, local_seq_len, hidden_size]
 
         original_input_ids = input_ids.detach().clone()
         return_loss = verifier_last_hidden_states is not None
@@ -251,27 +266,28 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
             # Initialized to True if the token is included in the loss_mask
             # or if there is no loss_mask
             prev_correct = (
-                loss_mask.clone()
+                loss_mask[:, :local_seq_len].clone()
                 if loss_mask is not None
-                else torch.ones(1, total_seq_len, device=device, dtype=torch.bool)
+                else torch.ones(1, local_seq_len, device=device, dtype=torch.bool)
             )
             metrics = {}
 
+        input_ids = original_input_ids[:, :local_seq_len]
         draft_tokens = []
         for ttt_step in range(ttt_steps):
             with torch.no_grad():
                 input_embeds = self.embed_tokens(input_ids)
-                # shape: [1, total_seq_len, hidden_size]
+                # shape: [1, local_seq_len, hidden_size]
             cache_position = torch.arange(
-                ttt_step * total_seq_len,
-                (ttt_step + 1) * total_seq_len,
+                ttt_step * local_seq_len,
+                (ttt_step + 1) * local_seq_len,
                 dtype=torch.long,
                 device=device,
             )
-            # shape: [total_seq_len]
+            # shape: [local_seq_len]
 
             hidden_states = torch.cat([input_embeds, hidden_states], dim=-1)
-            # shape: [1, total_seq_len, 2 * hidden_size]
+            # shape: [1, local_seq_len, 2 * hidden_size]
 
             position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
@@ -325,31 +341,48 @@ class Eagle3DraftModel(DraftVocabMixin, SpeculatorModel):
             # positions produce logits that no longer line up with
             # verifier_last_hidden_states and are sliced out of the loss (see
             # align_for_step).
-            input_ids = torch.cat(
-                [
-                    original_input_ids[:, 1 + ttt_step :],
-                    original_input_ids.new_zeros(1, 1 + ttt_step),
-                ],
-                dim=-1,
+            next_ids = original_input_ids[
+                :, ttt_step + 1 : ttt_step + 1 + local_seq_len
+            ]
+            input_ids = torch.nn.functional.pad(
+                next_ids, (0, local_seq_len - next_ids.shape[1])
             )
-            # shape: [1, total_seq_len]
 
-            if self._attn_impl == "simple_flex_attention":
-                if full_attn_mask is not None:
-                    full_attn_mask = extend_mask_for_draft_tokens(full_attn_mask)
-                if sliding_window_attn_mask is not None:
-                    sliding_window_attn_mask = extend_mask_for_draft_tokens(
-                        sliding_window_attn_mask
-                    )
-            else:
-                if full_attn_mask is not None:
-                    full_attn_mask = extend_dense_mask_for_draft_tokens(
-                        full_attn_mask, total_seq_len
-                    )
-                if sliding_window_attn_mask is not None:
-                    sliding_window_attn_mask = extend_dense_mask_for_draft_tokens(
-                        sliding_window_attn_mask, total_seq_len
-                    )
+            if ttt_step + 1 < ttt_steps:
+                if self._attn_impl == "simple_flex_attention":
+                    if device.type != "npu":
+                        if get_sp_size() > 1:
+                            kv_len = (ttt_step + 2) * total_seq_len
+                            if full_attn_mask is not None:
+                                full_attn_mask = self._build_attn_mask(
+                                    doc_ids_1d, total_seq_len, device, kv_len=kv_len
+                                )
+                            if sliding_window_attn_mask is not None:
+                                sliding_window_attn_mask = self._build_attn_mask(
+                                    doc_ids_1d,
+                                    total_seq_len,
+                                    device,
+                                    self.sliding_window,
+                                    kv_len=kv_len,
+                                )
+                        else:
+                            if full_attn_mask is not None:
+                                full_attn_mask = extend_mask_for_draft_tokens(
+                                    full_attn_mask
+                                )
+                            if sliding_window_attn_mask is not None:
+                                sliding_window_attn_mask = extend_mask_for_draft_tokens(
+                                    sliding_window_attn_mask
+                                )
+                else:
+                    if full_attn_mask is not None:
+                        full_attn_mask = extend_dense_mask_for_draft_tokens(
+                            full_attn_mask, total_seq_len
+                        )
+                    if sliding_window_attn_mask is not None:
+                        sliding_window_attn_mask = extend_dense_mask_for_draft_tokens(
+                            sliding_window_attn_mask, total_seq_len
+                        )
             position_ids = position_ids + 1
             # shape: [1, total_seq_len]
 

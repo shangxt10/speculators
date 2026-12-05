@@ -32,13 +32,19 @@ from speculators.train.checkpointer import (
 )
 from speculators.train.distributed import (
     apply_fully_sharded,
+    get_dp_group,
     get_local_rank,
     get_rank,
+    get_sp_group,
+    get_sp_rank,
+    get_sp_size,
     is_distributed,
+    synchronize_sp_gradients,
 )
 from speculators.train.graceful_shutdown import with_graceful_shutdown
 from speculators.train.optimizers import build_optimizers
 from speculators.train.recovery import BatchRecoveryCoordinator
+from speculators.train.sequence_parallel import split_batch_for_sp
 from speculators.train.utils import normalize_counted_metrics
 
 root_logger = logging.getLogger("speculators")
@@ -77,14 +83,25 @@ class _StepTimer:
         self._marks: dict[str, float] = {}
         self._memory: dict[str, float] = {}
         self._microbatch_ms: dict[str, float] = {}
-        self._num_tokens = 0
+        self._num_tokens = 0.0
+        self._memory_backend = None
 
     def reset(self, enabled: bool) -> None:
         self.enabled = enabled
         self._marks.clear()
         self._memory.clear()
         self._microbatch_ms.clear()
-        self._num_tokens = 0
+        self._num_tokens = 0.0
+
+        self._memory_backend = None
+        if enabled:
+            acc = torch.accelerator.current_accelerator(check_available=True)
+            if acc is not None:
+                backend = torch.get_device_module(acc.type)
+                reset_peak = getattr(backend, "reset_peak_memory_stats", None)
+                if reset_peak is not None:
+                    reset_peak()
+                    self._memory_backend = backend
 
     def mark(self, name: str) -> None:
         if self.enabled:
@@ -136,7 +153,7 @@ class _StepTimer:
             return
         m = self._marks
         if document_ids is not None:
-            self._num_tokens += int((document_ids != -1).sum().item())
+            self._num_tokens += int((document_ids != -1).sum().item()) / get_sp_size()
         phases = {
             "queue_ms": m["queue"] - m["fetch_start"],
             "h2d_ms": m["fetch"] - m["pre_h2d"],
@@ -149,7 +166,7 @@ class _StepTimer:
                 self._microbatch_ms.get(key, 0.0) + seconds * 1000
             )
 
-    def profile(self, num_tokens: int | None = None) -> dict | None:
+    def profile(self, num_tokens: float | None = None) -> dict | None:
         """Return per-rank timings and sampled allocated memory."""
         if not self.enabled:
             return None
@@ -173,6 +190,9 @@ class _StepTimer:
         }
         if self._memory:
             result["memory_mb"] = dict(self._memory)
+        peak_memory = getattr(self._memory_backend, "max_memory_allocated", None)
+        if peak_memory is not None:
+            result["peak_allocated_mb"] = peak_memory() / 1024**2
         return result
 
 
@@ -306,6 +326,8 @@ class Trainer:
         val_loader: DataLoader | None = None,
     ):
         self.model = model
+        self._sp_splits_batch = getattr(model, "_sp_splits_batch", True)
+        self._sp_shards_context = getattr(model, "_sp_shards_context", False)
         self.config = config
         self.local_rank = get_local_rank()
         self.rank = get_rank()
@@ -534,19 +556,18 @@ class Trainer:
     def _setup_model_ddp(self, load_checkpoint: bool):
         self.model.to(self.local_rank)  # type: ignore[arg-type]
 
-        if load_checkpoint:
-            if dist.get_rank() == 0:
-                self.checkpointer.load_model_state_dict(
-                    self.model, float_dtype=_CHECKPOINT_FLOAT_DTYPE
-                )
-        else:
-            # Fresh init: broadcast rank 0's random initialization to all ranks
-            for param in self.model.parameters():
-                dist.broadcast(param.data, src=0)
-            dist.barrier()
+        if load_checkpoint and dist.get_rank() == 0:
+            self.checkpointer.load_model_state_dict(
+                self.model, float_dtype=_CHECKPOINT_FLOAT_DTYPE
+            )
+        # Each DP subgroup needs the same initial or restored weights.
+        for param in self.model.parameters():
+            dist.broadcast(param.data, src=0)
 
-        # DDP constructor broadcasts rank 0's params to all ranks
-        self.model = DistributedDataParallel(self.model)  # type: ignore[assignment]
+        # Scope DDP to the DP sub-group so its all-reduce averages across DP
+        # peers only; the trainer sums SP gradients at the optimizer boundary.
+        dp_group = get_dp_group()
+        self.model = DistributedDataParallel(self.model, process_group=dp_group)  # type: ignore[assignment]
 
     def setup_optimizer(self):
         # Setup optimizer(s). The "muon" option returns two optimizers (Muon for the
@@ -678,6 +699,51 @@ class Trainer:
             )
         return skip_steps, batches_to_discard
 
+    def _validate_sp_batch(self, batch, device: torch.device) -> None:
+        # Data ranks share sampler indices, but independently loaded records
+        # can fail. Stop all ranks before attention if their packing diverges.
+        group = get_sp_group()
+        if group is None:
+            raise RuntimeError("Sequence parallel process group was not initialized")
+        metadata = torch.stack(
+            [
+                batch[key].to(torch.long)
+                for key in ("input_ids", "loss_mask", "position_ids", "document_ids")
+            ]
+        ).to(device, non_blocking=True)
+        reference = metadata.clone()
+        dist.broadcast(
+            reference, src=dist.get_process_group_ranks(group)[0], group=group
+        )
+        mismatch = (reference != metadata).any().to(torch.int32)
+        dist.all_reduce(mismatch, op=dist.ReduceOp.MAX)
+        if mismatch.item():
+            raise RuntimeError(
+                "Sequence-parallel ranks loaded different packed batches"
+            )
+
+    def _move_batch_to_device(self, batch, call_kwargs):
+        device = torch.device(self.device_type, self.local_rank)
+        sp_size = get_sp_size()
+        if sp_size > 1:
+            self._validate_sp_batch(batch, device)
+            if self._sp_splits_batch:
+                lookahead = max(0, (call_kwargs or {}).get("ttt_steps", 3) - 1)
+                batch = split_batch_for_sp(
+                    batch, get_sp_rank(), sp_size, lookahead=lookahead
+                )
+            elif self._sp_shards_context:
+                # Anchor selection uses the global IDs and masks; the backbone
+                # only projects this rank's contiguous verifier context slice.
+                batch = dict(batch)
+                batch["hidden_states"] = batch["hidden_states"].chunk(sp_size, dim=1)[
+                    get_sp_rank()
+                ]
+        return {
+            k: v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v
+            for k, v in batch.items()
+        }
+
     def train_epoch(
         self,
         epoch: int,
@@ -746,12 +812,7 @@ class Trainer:
                 ),
             )
             timer.mark("pre_h2d")
-            gpu_batch = {
-                k: v.to(self.local_rank, non_blocking=True)
-                if isinstance(v, torch.Tensor)
-                else v
-                for k, v in batch.items()
-            }
+            gpu_batch = self._move_batch_to_device(batch, self.config.train_call_kwargs)
 
             timer.mark("fetch")
             # DDP requires both forward and backward inside no_sync.
@@ -770,7 +831,10 @@ class Trainer:
             # are excluded from the clipping measurement.
             timer.add_microbatch(gpu_batch["document_ids"])
             metrics["error_records_sum"] = torch.full(
-                (), batch["error_records"], dtype=torch.float32, device=loss.device
+                (),
+                batch["error_records"] if get_sp_rank() == 0 else 0,
+                dtype=torch.float32,
+                device=loss.device,
             )
             metrics["error_records_total"] = torch.full(
                 (),
@@ -784,6 +848,7 @@ class Trainer:
             if not is_boundary:
                 continue
 
+            synchronize_sp_gradients(self.model)
             timer.mark("pre_clip")
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
             timer.mark("bwd")
@@ -865,12 +930,7 @@ class Trainer:
                 batch,
                 synchronize=_should_sync_recovery(i, num_batches - 1),
             )
-            gpu_batch = {
-                k: v.to(self.local_rank, non_blocking=True)
-                if isinstance(v, torch.Tensor)
-                else v
-                for k, v in batch.items()
-            }
+            gpu_batch = self._move_batch_to_device(batch, self.config.val_call_kwargs)
 
             with torch.autocast(
                 self.device_type, dtype=self.config.hidden_states_dtype

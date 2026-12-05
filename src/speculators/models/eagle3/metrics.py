@@ -34,17 +34,14 @@ def align_for_step(
         indices of logits for ttt_step_2 = [3, 4, 5, 6, 7, 8, 9, 10, 11] # shift by 2
     The indices for the loss_mask need to be kept in line with the targets indices
     """
-    logits = logits[:, :-ttt_step] if ttt_step > 0 else logits
-    # shape: [1, total_seq_len - ttt_step, draft_vocab_size]
-    targets = targets[:, ttt_step:]
-    # shape: [1, total_seq_len - ttt_step, draft_vocab_size]
+    # The target tensor may include the next shard's start for teacher forcing.
+    valid = min(logits.shape[1], max(0, targets.shape[1] - ttt_step))
+    logits = logits[:, :valid]
+    targets = targets[:, ttt_step : ttt_step + valid]
     if loss_mask is not None:
-        loss_mask = loss_mask[:, ttt_step:]
-        # shape: [1, total_seq_len - ttt_step]
+        loss_mask = loss_mask[:, ttt_step : ttt_step + valid]
     if prev_correct is not None:
-        # Align with draft starts
-        prev_correct = prev_correct[:, :-ttt_step] if ttt_step > 0 else prev_correct
-        # shape: [1, total_seq_len - ttt_step]
+        prev_correct = prev_correct[:, :valid]
     return logits, targets, loss_mask, prev_correct
 
 
@@ -105,9 +102,8 @@ def compute_metrics(
 
     # The ids arrive unaligned, so apply the same slicing align_for_step
     # applies to the tensors they came from.
-    if ttt_step > 0:
-        pred_ids = pred_ids[:, :-ttt_step]
-    target_ids = target_ids[:, ttt_step:]
+    pred_ids = pred_ids[:, :seq_len]
+    target_ids = target_ids[:, ttt_step : ttt_step + seq_len]
 
     full_correct, full_total, cond_correct, cond_total = compute_accuracy_single_step(
         pred_ids, target_ids, s_loss_mask, s_prev_correct

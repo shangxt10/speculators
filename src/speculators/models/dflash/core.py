@@ -2,6 +2,7 @@ import logging
 from typing import ClassVar
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.nn.attention.flex_attention import create_block_mask, create_mask
 from transformers import PretrainedConfig
@@ -64,6 +65,9 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
     t2d: torch.Tensor | None
     d2t: torch.Tensor | None
 
+    _sp_splits_batch: ClassVar[bool] = False
+    _sp_shards_context: ClassVar[bool] = True
+
     def _make_backbone(self, config: DFlashSpeculatorConfig) -> DFlashBackbone:
         return DFlashBackbone(
             config.transformer_layer_config, len(self.target_layer_ids)
@@ -86,6 +90,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             if self._attn_impl == "eager"
             else create_mask
         )
+
         super().__init__(config=config)
         self._init_vocab(config)
 
@@ -373,6 +378,8 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             is_causal=is_causal,
             sliding_window=sliding_window,
         )
+        if device.type == "npu" and self._attn_impl == "simple_flex_attention":
+            return mask_mod
         return self._create_mask_fn(
             mask_mod,
             B=None,
@@ -384,11 +391,28 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
 
     @torch.compiler.disable
     def _build_attention_mask(self, loss_mask, max_anchors, document_ids, device):
+        from speculators.train.distributed import (  # noqa: PLC0415
+            get_sp_group,
+            get_sp_rank,
+            get_sp_size,
+        )
+
         total_seq_len = loss_mask.shape[1]
+        sp_size = get_sp_size()
 
         anchor_positions, anchor_valid = select_anchors(
             loss_mask, max_anchors, self.block_size
         )
+
+        if sp_size > 1:
+            sp_group = get_sp_group()
+            if sp_group is None:
+                raise RuntimeError(
+                    "Sequence parallel process group was not initialized"
+                )
+            src = dist.get_process_group_ranks(sp_group)[0]
+            dist.broadcast(anchor_positions, src=src, group=sp_group)
+            dist.broadcast(anchor_valid, src=src, group=sp_group)
 
         full_attn_mask = None
         if self.uses_full_attn:
@@ -410,6 +434,15 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
                 sliding_window=self.sliding_window,
             )
 
+        if sp_size > 1:
+            sp_rank = get_sp_rank()
+            if max_anchors % sp_size:
+                raise ValueError("max_anchors must be divisible by sp_size")
+            n_per_rank = max_anchors // sp_size
+            local_start = sp_rank * n_per_rank
+            anchor_positions = anchor_positions[local_start : local_start + n_per_rank]
+            anchor_valid = anchor_valid[local_start : local_start + n_per_rank]
+
         return full_attn_mask, sliding_window_attn_mask, anchor_positions, anchor_valid
 
     def _build_targets(
@@ -418,12 +451,14 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         block_positions: torch.Tensor,  # [num_blocks * block_size]
     ) -> torch.Tensor:  # [1, num_blocks * block_size, draft_vocab_size]
         """Build verifier-logit targets for the selected draft block positions."""
+        from speculators.train.distributed import get_sp_size  # noqa: PLC0415
+
         total_seq_len = verifier_last_hidden_states.shape[1]
 
         with torch.no_grad():
             # If there are fewer block positions than base positions, compute
             # the verifier head only for the positions used as targets.
-            if block_positions.numel() < total_seq_len:
+            if block_positions.numel() < total_seq_len or get_sp_size() > 1:
                 target_indices = (
                     block_positions
                     if self.config.sample_from_anchor
@@ -450,8 +485,25 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         max_anchors: int = 512,
     ) -> tuple[BackboneInputs, BlockLayout]:
         """Prepare embeddings, positions, and masks for the backbone."""
+        from speculators.train.distributed import (  # noqa: PLC0415
+            get_sp_rank,
+            get_sp_size,
+        )
+
         device = hidden_states.device
-        total_seq_len = hidden_states.shape[1]
+        total_seq_len = input_ids.shape[1]
+
+        sp_size = get_sp_size()
+        sp_rank = get_sp_rank()
+        if total_seq_len % sp_size != 0:
+            raise ValueError(
+                f"total_seq_len ({total_seq_len}) must be divisible by "
+                f"sp_size ({sp_size}) for DFlash/DSpark SP"
+            )
+        local_seq_len = total_seq_len // sp_size if sp_size > 1 else total_seq_len
+        sp_start = sp_rank * local_seq_len
+        if hidden_states.shape[1] not in (total_seq_len, local_seq_len):
+            raise ValueError("Invalid verifier context length for DFlash/DSpark SP")
 
         if position_ids is None:
             position_ids = torch.arange(
@@ -462,7 +514,8 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             self._build_attention_mask(loss_mask, max_anchors, document_ids, device)
         )
 
-        mask_tokens_size = max_anchors * self.block_size
+        local_num_anchors = len(anchor_positions)
+        mask_tokens_size = local_num_anchors * self.block_size
 
         mask_token_ids = torch.full(
             (1, mask_tokens_size),
@@ -477,7 +530,13 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         mask_position_ids = get_base_indices_for_anchored_blocks(
             position_ids[0, anchor_positions], self.block_size
         )
-        position_ids = torch.cat([position_ids, mask_position_ids.unsqueeze(0)], dim=1)
+        local_position_ids = torch.cat(
+            [
+                position_ids[:, sp_start : sp_start + local_seq_len],
+                mask_position_ids.unsqueeze(0),
+            ],
+            dim=1,
+        )
         # shape: [1, total_seq_len + num_anchors*block_size]
 
         anchored_block_indices = get_base_indices_for_anchored_blocks(
@@ -507,8 +566,10 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         )
         inputs = BackboneInputs(
             noise_embedding,
-            hidden_states,
-            position_ids,
+            hidden_states[:, sp_start : sp_start + local_seq_len]
+            if hidden_states.shape[1] == total_seq_len
+            else hidden_states,
+            local_position_ids,
             sliding_window_attn_mask,
             full_attn_mask,
         )

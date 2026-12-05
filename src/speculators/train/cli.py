@@ -686,7 +686,24 @@ def main(cfg: TrainConfig):  # noqa: C901
     )
 
     # Setup distributed training
-    maybe_setup_distributed()
+    sp_size = cfg.trainer.sp_size
+    maybe_setup_distributed(sp_size=sp_size)
+
+    if sp_size > 1:
+        if not is_distributed():
+            raise ValueError("--sp-size > 1 requires torchrun")
+        if args.total_seq_len % sp_size:
+            raise ValueError("--total-seq-len must be divisible by --sp-size")
+        if args.speculator_type not in ("eagle3", "dflash", "dspark", "peagle"):
+            raise ValueError(
+                "Ulysses SP supports Eagle3, P-Eagle, DFlash, and DSpark training"
+            )
+        if args.draft_attn_impl != "simple_flex_attention":
+            raise ValueError(
+                "--sp-size > 1 requires --draft-attn-impl simple_flex_attention"
+            )
+        if args.speculator_type in ("dflash", "dspark") and args.max_anchors % sp_size:
+            raise ValueError("--max-anchors must be divisible by --sp-size")
 
     # Publish train config to metric backends that support hyperparameter logging
     log_run_config(cfg)
@@ -739,6 +756,17 @@ def main(cfg: TrainConfig):  # noqa: C901
     model_class = registry[args.speculator_type]
 
     draft_model = build_draft_model(args, model_class, t2d, d2t, draft_vocab_size)
+
+    if sp_size > 1:
+        layer_config = draft_model.config.transformer_layer_config
+        q_heads = layer_config.num_attention_heads
+        kv_heads = layer_config.num_key_value_heads
+        if q_heads % sp_size:
+            raise ValueError(f"{q_heads} query heads must be divisible by --sp-size")
+        if max(kv_heads, sp_size) % min(kv_heads, sp_size):
+            raise ValueError(
+                f"Incompatible {kv_heads} KV heads for --sp-size {sp_size}"
+            )
 
     # Get target layer IDs from the model (resolved at model level)
     num_target_layers = len(draft_model.target_layer_ids)  # type: ignore[arg-type]

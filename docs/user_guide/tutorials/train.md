@@ -794,3 +794,21 @@ After training your model:
 2. **Deploy to production** - See [Serve in vLLM](serve_vllm.md)
 3. **Fine-tune further** - Use `--from-pretrained ./output/checkpoints/checkpoint_best` to continue training
 4. **Upload to HuggingFace** - Share your model with the community
+
+## Ulysses sequence parallelism
+
+Use `--sp-size` to split drafter training across devices for Eagle3, P-Eagle, DFlash, and DSpark. Launch with `torchrun` and `--draft-attn-impl simple_flex_attention`. The SP degree must divide the world size, packed sequence length, and query head count. DFlash and DSpark also require `--max-anchors` to be divisible by the SP degree. KV heads must either divide the SP degree or be divisible by it. When enabled, FSDP shards across the remaining data-parallel dimension.
+
+On Ascend, use a matching Linux PyTorch, torch-npu, and CANN environment with HCCL. The packed attention path uses Ascend fused attention for supported shapes and recomputes bounded attention tiles in backward for other shapes. To smoke-test DSpark with precomputed verifier hidden states:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc_per_node=2 \
+  -m speculators.train --speculator-type dspark \
+  --verifier-name-or-path "$VERIFIER" --data-path "$DATA_PATH" \
+  --save-path "$RUN_DIR" --on-missing raise \
+  --sp-size 2 --total-seq-len 32768 --max-anchors 512 \
+  --draft-attn-impl simple_flex_attention --gradient-checkpointing \
+  --loss-implementation eager --optimizer-implementation eager --log-freq 1 --max-steps 5
+```
+
+Compare with the same configuration at `--sp-size 1` in a separate run directory. Use the same packed batch and anchor budget when comparing `peak_allocated_mb` in the training profile. The peak tracks the device allocator and can exclude HCCL workspace. The SP degree changes the number of data replicas on a fixed number of devices. DFlash and DSpark transfer each rank's verifier context shard, while the final verifier hidden states remain available for gathering anchor targets.

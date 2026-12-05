@@ -129,9 +129,8 @@ def create_train_val_loaders(
 ) -> tuple[DataLoader, DataLoader]:
     """Create training and validation DataLoaders.
 
-    Non-data SP ranks get lightweight loaders with no workers (they receive
-    batches via scatter).  Reads DP/SP topology from
-    :mod:`speculators.train.distributed`.
+    SP ranks in one DP replica use the same packing sampler indices.
+    Reads DP/SP topology from :mod:`speculators.train.distributed`.
 
     ``seed`` sets the training packing order and must be the same on every
     rank. Validation keeps a fixed order, so runs with different seeds are

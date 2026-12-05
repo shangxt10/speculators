@@ -453,7 +453,21 @@ def _reduce_elementwise_loss(
         )
         elementwise_loss = elementwise_loss * decay_mult
 
-    denominator = loss_mask.sum(dim=1) + _LOSS_REDUCTION_EPS
+    return reduce_masked_loss(elementwise_loss, loss_mask)
 
-    batch_loss = torch.sum(elementwise_loss, dim=1) / denominator  # shape: [1]
-    return batch_loss.mean()  # shape: []
+
+def reduce_masked_loss(elementwise_loss: torch.Tensor, loss_mask: torch.Tensor):
+    """Average across a logical sample, preserving only the local gradient."""
+    import torch.distributed as dist  # noqa: PLC0415
+
+    from speculators.train.distributed import get_sp_group, get_sp_size  # noqa: PLC0415
+
+    numerator = elementwise_loss.sum(dim=1, dtype=torch.float32)
+    denominator = loss_mask.sum(dim=1, dtype=torch.float32)
+    if get_sp_size() > 1:
+        totals = torch.stack((numerator.detach(), denominator))
+        dist.all_reduce(totals, group=get_sp_group())
+        total_numerator, denominator = totals.unbind()
+        # Gradients are summed once, after backward, by the trainer.
+        numerator = total_numerator + (numerator - numerator.detach())
+    return (numerator / (denominator + _LOSS_REDUCTION_EPS)).mean()
