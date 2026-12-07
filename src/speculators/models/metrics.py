@@ -19,7 +19,7 @@ def compute_greedy_block_metrics(
     total_per_pos = valid_slots.sum(dim=0, dtype=torch.float32)
     # Count only the leading run of correct slots, plus the verifier bonus token.
     accepted_length = (
-        correct_and_valid.cumprod(dim=-1, dtype=torch.float32).sum(dim=-1) + 1.0
+        correct_and_valid.to(torch.float32).cumprod(dim=-1).sum(dim=-1) + 1.0
     )
     valid_blocks = valid_slots.any(dim=-1).to(torch.float32)
 

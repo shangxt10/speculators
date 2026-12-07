@@ -189,7 +189,8 @@ def _npu_packed_attention(query, key, value, mask_mod, scaling):
         allowed = None
         if mask_mod is not None:
             q_indices = torch.arange(start, start + q.shape[2], device=q.device)
-            allowed = mask_mod(0, 0, q_indices[:, None], kv_indices[None, :])
+            zero = q_indices.new_zeros(())
+            allowed = mask_mod(zero, zero, q_indices[:, None], kv_indices[None, :])
         # The BNSD kernel on some CANN releases supports only aligned
         # lengths up to 32K. Keep the same bounded query tile for other shapes.
         if (
@@ -199,8 +200,8 @@ def _npu_packed_attention(query, key, value, mask_mod, scaling):
             and q.shape[-1] in (64, 80, 96, 120, 128, 256)
         ):
             return torch_npu.npu_fusion_attention(
-                q.contiguous(),
-                k,
+                q.to(v.dtype).contiguous(),
+                k.to(v.dtype).contiguous(),
                 v,
                 q.shape[1],
                 "BNSD",
