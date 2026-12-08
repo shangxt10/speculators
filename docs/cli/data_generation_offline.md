@@ -45,6 +45,8 @@ speculators generate-offline-data \
 
 - **`--request-timeout`** (float) Timeout in seconds for each individual vLLM request.
 
+- **`--lock-timeout`** (float, default: `120`) Seconds to wait for vLLM to release the temporary file's write lock after the HTTP response. Use a longer timeout when the connector needs more time to quantize or write large samples.
+
 - **`--max-retries`** (int) Maximum number of retry attempts per request on failure.
 
 - **`--fail-on-error`** (flag) Abort when a request fails after all retries. By default, failed samples are skipped.

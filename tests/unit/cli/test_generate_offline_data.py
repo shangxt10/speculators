@@ -53,6 +53,7 @@ def _run_worker(
     replies: list[dict[str, torch.Tensor]],
     *,
     validate_outputs: bool = True,
+    lock_timeout: float | None = None,
 ) -> tuple[dict[str, Any], list[int]]:
     """Run ``_worker`` over ``items`` against a fake server.
 
@@ -67,6 +68,8 @@ def _run_worker(
     async def fake_generate_hidden_states_async(_client, _model, item, **_kwargs):
         source_path = server_dir / f"generated_{item['idx']}.safetensors"
         save_file(next(served), source_path)
+        if lock_timeout is not None:
+            await asyncio.to_thread(Path(f"{source_path}.lock").touch)
         return str(source_path), {}
 
     monkeypatch.setattr(
@@ -104,10 +107,41 @@ def _run_worker(
                 cancel_event=asyncio.Event(),
                 failure_tracker=None,
                 stats=stats,
+                lock_timeout=mod.DEFAULT_LOCK_TIMEOUT
+                if lock_timeout is None
+                else lock_timeout,
             )
 
     asyncio.run(scenario())
     return stats, skipped_indices
+
+
+def test_write_lock_timeout_is_forwarded_and_logged(
+    monkeypatch, tmp_path, output_dir, caplog
+):
+    calls = []
+
+    async def time_out(lock_path, **kwargs):
+        calls.append((lock_path, kwargs["timeout"]))
+        raise TimeoutError
+
+    monkeypatch.setattr(mod, "wait_for_lock_async", time_out)
+    stats, skipped = _run_worker(
+        monkeypatch,
+        tmp_path,
+        output_dir,
+        [{"idx": 11, "input_ids": [1, 2]}],
+        [_payload([1, 2])],
+        lock_timeout=120,
+    )
+    lock_path = tmp_path / "server" / "generated_11.safetensors.lock"
+    assert calls == [(str(lock_path), 120)]
+    assert stats["errors"] == 1
+    assert skipped == [11]
+    assert "Timed out after 120s" in caplog.text
+    assert str(lock_path) in caplog.text
+    assert lock_path.exists()
+    assert not (output_dir / "hs_11.safetensors").exists()
 
 
 @pytest.mark.parametrize(

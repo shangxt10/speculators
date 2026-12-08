@@ -14,6 +14,7 @@ Usage::
 
 import asyncio
 import logging
+import math
 import os
 import shutil
 import sys
@@ -34,6 +35,7 @@ from speculators.data_generation.offline import (
     get_indices_to_process,
 )
 from speculators.data_generation.vllm_client import (
+    DEFAULT_LOCK_TIMEOUT,
     DEFAULT_MAX_RETRIES,
     DEFAULT_REQUEST_TIMEOUT,
     generate_hidden_states_async,
@@ -149,6 +151,8 @@ async def _worker(  # noqa: C901
     cancel_event: asyncio.Event,
     failure_tracker: _FailureTracker | None,
     stats: dict[str, Any],
+    *,
+    lock_timeout: float = DEFAULT_LOCK_TIMEOUT,
 ):
     """Worker that pulls items from queue and sends them to the vLLM endpoint."""
     while True:
@@ -178,7 +182,13 @@ async def _worker(  # noqa: C901
                 vllm_s = time.perf_counter() - t_vllm
             lock_path = hidden_states_path + ".lock"
             if Path(lock_path).exists():  # noqa: ASYNC240
-                await wait_for_lock_async(lock_path)
+                try:
+                    await wait_for_lock_async(lock_path, timeout=lock_timeout)
+                except TimeoutError as exc:
+                    raise TimeoutError(
+                        f"Timed out after {lock_timeout:g}s waiting for the vLLM "
+                        f"hidden-states write lock at {lock_path}"
+                    ) from exc
 
             async with write_semaphore:
                 write_s = await asyncio.to_thread(
@@ -279,6 +289,8 @@ async def _generate_and_save_hidden_states(
     max_consecutive_errors: int | None,
     world_size: int,
     rank: int,
+    *,
+    lock_timeout: float = DEFAULT_LOCK_TIMEOUT,
 ):
     dataset = load_from_disk(preprocessed_data)
 
@@ -361,6 +373,7 @@ async def _generate_and_save_hidden_states(
                         cancel_event,
                         failure_tracker,
                         stats,
+                        lock_timeout=lock_timeout,
                     )
                 )
                 for _ in range(concurrency * 2)
@@ -500,6 +513,10 @@ def generate_offline_data(
             ),
         ),
     ] = 0,
+    lock_timeout: Annotated[
+        float,
+        typer.Option(help="Seconds to wait for vLLM to release its file write lock"),
+    ] = DEFAULT_LOCK_TIMEOUT,
 ) -> None:
     """Generate hidden states offline from a vLLM server.
 
@@ -508,6 +525,8 @@ def generate_offline_data(
     """
     if concurrency < 1:
         raise typer.BadParameter("--concurrency must be >= 1")
+    if not math.isfinite(lock_timeout) or lock_timeout <= 0:
+        raise typer.BadParameter("--lock-timeout must be a positive finite number")
     if rank < 0 or rank >= world_size:
         raise typer.BadParameter("--rank must be in range [0, world_size)")
     setup_root_logger()
@@ -530,6 +549,7 @@ def generate_offline_data(
                 max_consecutive_errors=max_consecutive_errors,
                 world_size=world_size,
                 rank=rank,
+                lock_timeout=lock_timeout,
             )
         )
     except KeyboardInterrupt:
