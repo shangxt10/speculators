@@ -5,7 +5,7 @@ from transformers import PretrainedConfig
 
 from speculators.losses import LossConfig, kl_div_loss, resolve_loss_config
 from speculators.model import SpeculatorModel
-from speculators.models.components import BlockLayout
+from speculators.models.components import BackboneInputs, BlockLayout
 from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dspark.config import DSparkSpeculatorConfig
 from speculators.models.dspark.metrics import compute_metrics
@@ -108,6 +108,34 @@ class DSparkDraftModel(DFlashDraftModel):
             "dpace_alpha": dpace_alpha,
         }
         return dict(shared), dict(shared)
+
+    def prepare_backbone_inputs(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        loss_mask: torch.Tensor,
+        document_ids: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
+        max_anchors: int = 512,
+    ) -> tuple[BackboneInputs, BlockLayout]:
+        inputs, layout = super().prepare_backbone_inputs(
+            hidden_states, input_ids, loss_mask, document_ids, position_ids, max_anchors
+        )
+        # Each slot predicts its target token, which is one position later when
+        # sampling from the anchor. Once a block reaches a non-target token,
+        # later supervised spans must start from their own anchors.
+        target_positions = layout.block_positions + int(layout.sample_from_anchor)
+        target_prefix = (
+            loss_mask[:, target_positions]
+            .bool()
+            .to(torch.float32)
+            .reshape(-1, self.block_size)
+            .cumprod(dim=1)
+            .reshape_as(layout.loss_mask)
+        )
+        return inputs, layout._replace(
+            loss_mask=layout.loss_mask * target_prefix.to(layout.loss_mask.dtype)
+        )
 
     def forward(
         self,
