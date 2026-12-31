@@ -11,14 +11,14 @@ die() { echo "ERROR: $*" >&2; exit 1; }
     die "Usage: bash $0 <node_rank: 0..3> <launch_id> [--resume]"
 NODE_RANK=$1
 LAUNCH_ID=$2
-CODE_PATH=${CODE_PATH:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}
+CODE_PATH=${CODE_PATH:-/hpfs/huawei/shangxt/speculators}
 [[ -f "$CODE_PATH/scripts/dspark_train_supervisor.py" && -d "$CODE_PATH/src/speculators/train" ]] ||
     die "Set CODE_PATH to the Speculators repository containing scripts/dspark_train_supervisor.py"
 MODEL=${MODEL:-/hpfs/huawei/lzx/weights/Xing4.1-Preview-RL-1114}
-DRAFT_PATH=${DRAFT_PATH:-/hpfs/huawei/lzx/weights-285b-71W18W-RL-SWA-8-think/checkpoints/xuxun_swa_4k}
-DATA_PATH=${DATA_PATH:-/hpfs/huawei/xxd/product_data/hidden_states/9w_preprocessed}
-HS_PATH=${HS_PATH:-/hpfs/huawei/xxd/product_data/hidden_states/9w_data_hidden_states_1}
-OUTPUT_DIR=${OUTPUT_DIR:-/hpfs/huawei/xxd/train/weights/weights-285b-128k-gqa-swa-think-xuxun-1221-4nodes-sp2}
+DRAFT_PATH=${DRAFT_PATH:-/hpfs/huawei/lzx/weights-285b-71W18W-mla-swa-think/checkpoints/xuxun_swa_4k}
+DATA_PATH=${DATA_PATH:-/hpfs/huawei/xxd/product_data/hidden_states/19w_preprocessed}
+HS_PATH=${HS_PATH:-/hpfs/huawei/xxd/product_data/hidden_states/19w_data_hidden_states_1}
+OUTPUT_DIR=${OUTPUT_DIR:-/hpfs/huawei/shangxt/Telecom-285B/weights-285b-128k-mla-swa-think-xuxun-1231-4nodes-sp2}
 MASTER_PORT=${MASTER_PORT:-29601}
 MAX_RESTARTS=${MAX_RESTARTS:-29}
 RESTART_DELAY_SECONDS=${RESTART_DELAY_SECONDS:-60}
@@ -45,15 +45,71 @@ done
 [[ $MASTER_PORT =~ ^[1-9][0-9]{0,4}$ && $MASTER_PORT -le 65535 ]] || die "Invalid MASTER_PORT"
 
 # Set HCCL_IF_IP on each host to select a specific NIC on multi-homed machines.
-read -r interface local_ip < <(
-    ip -o -4 addr show scope global | awk -v wanted="${HCCL_IF_IP:-}" '
-        { split($4, addr, "/") }
-        (wanted ? addr[1] == wanted : addr[1] ~ /^10\.126\./) && !found {
-            sub(/@.*/, "", $2)
-            print $2, addr[1]
-            found = 1
-        }'
-) || die "No matching IPv4 interface. Set HCCL_IF_IP to this host's training IP"
+discover_interface_ip() {
+    local wanted="${HCCL_IF_IP:-}"
+    if command -v ip >/dev/null 2>&1; then
+        ip -o -4 addr show scope global | awk -v wanted="$wanted" '
+            { split($4, addr, "/") }
+            (wanted ? addr[1] == wanted : addr[1] ~ /^10\.126\./) && !found {
+                sub(/@.*/, "", $2)
+                print $2, addr[1]
+                found = 1
+            }'
+        return 0
+    fi
+
+    local ifconfig_cmd=""
+    if command -v ifconfig >/dev/null 2>&1; then
+        ifconfig_cmd="ifconfig"
+    elif [[ -x /sbin/ifconfig ]]; then
+        ifconfig_cmd="/sbin/ifconfig"
+    elif [[ -x /usr/sbin/ifconfig ]]; then
+        ifconfig_cmd="/usr/sbin/ifconfig"
+    fi
+
+    if [[ -n "$ifconfig_cmd" ]]; then
+        "$ifconfig_cmd" -a | awk -v wanted="$wanted" '
+            /^[^[:space:]]/ {
+                iface = $1
+                sub(/:$/, "", iface)
+            }
+            /inet / {
+                ip = $2
+                sub(/^addr:/, "", ip)
+                if ((wanted != "" && ip == wanted) || (wanted == "" && ip ~ /^10\.126\./) ) {
+                    if (!found) {
+                        print iface, ip
+                        found = 1
+                    }
+                }
+            }'
+        return 0
+    fi
+
+    if command -v hostname >/dev/null 2>&1; then
+        local host_ip
+        host_ip=$(hostname -I 2>/dev/null | tr ' ' '\n' | awk -v wanted="$wanted" '
+            (wanted ? $0 == wanted : $0 ~ /^10\.126\./) && !found { print $0; found = 1 }')
+        if [[ -n "$host_ip" ]]; then
+            # No ip/ifconfig available; use the kernel route to pick a NIC.
+            local route_dev
+            route_dev=$(awk '
+                $2 == "00000000" && $1 != "" {
+                    dev = $1
+                }
+                END { print dev }
+            ' /proc/net/route 2>/dev/null)
+            if [[ -n "$route_dev" ]]; then
+                echo "$route_dev $host_ip"
+                return 0
+            fi
+        fi
+    fi
+    return 1
+}
+
+read -r interface local_ip < <(discover_interface_ip) || die "No matching IPv4 interface. Set HCCL_IF_IP to this host's training IP"
+[[ -n "${interface:-}" && -n "${local_ip:-}" ]] || die "No matching IPv4 interface. Set HCCL_IF_IP to this host's training IP"
 export HCCL_IF_IP="$local_ip"
 export GLOO_SOCKET_IFNAME="$interface" IP_SOCKET_IFNAME="$interface" HCCL_SOCKET_IFNAME="$interface"
 
